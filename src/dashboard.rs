@@ -1,0 +1,328 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Stdout, stdout};
+use std::time::Duration;
+
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::{Frame, Terminal};
+
+const MAX_TASK_LOG_LINES: usize = 200;
+const MAX_GLOBAL_LOG_LINES: usize = 40;
+
+#[derive(Debug, Clone, Default)]
+pub struct UsageWindowSnapshot {
+    pub label: String,
+    pub used_percent: f64,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DashboardEvent {
+    Iteration {
+        iteration: usize,
+        milestone_idx: usize,
+        milestone_description: String,
+        total_tasks: usize,
+    },
+    TaskRegistered {
+        task_key: String,
+        title: String,
+    },
+    TaskLine {
+        task_key: String,
+        line: String,
+    },
+    TaskStatus {
+        task_key: String,
+        status: String,
+    },
+    UsageUpdated {
+        windows: Vec<UsageWindowSnapshot>,
+    },
+    GlobalLine {
+        line: String,
+    },
+}
+
+pub struct Dashboard {
+    enabled: bool,
+    terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
+    state: DashboardState,
+}
+
+impl Dashboard {
+    pub fn new(enabled: bool) -> Result<Self> {
+        if !enabled {
+            return Ok(Self {
+                enabled,
+                terminal: None,
+                state: DashboardState::default(),
+            });
+        }
+
+        enable_raw_mode()?;
+        let mut output = stdout();
+        execute!(output, EnterAlternateScreen)?;
+        let backend = CrosstermBackend::new(output);
+        let terminal = Terminal::new(backend)?;
+
+        Ok(Self {
+            enabled,
+            terminal: Some(terminal),
+            state: DashboardState::default(),
+        })
+    }
+
+    pub fn apply(&mut self, event: DashboardEvent) {
+        match event {
+            DashboardEvent::Iteration {
+                iteration,
+                milestone_idx,
+                milestone_description,
+                total_tasks,
+            } => {
+                self.state.iteration = iteration;
+                self.state.milestone_idx = milestone_idx;
+                self.state.milestone_description = milestone_description;
+                self.state.total_tasks = total_tasks;
+            }
+            DashboardEvent::TaskRegistered { task_key, title } => {
+                self.state.tasks.entry(task_key).or_insert(TaskPane {
+                    title,
+                    status: "pending".to_string(),
+                    lines: VecDeque::new(),
+                });
+            }
+            DashboardEvent::TaskLine { task_key, line } => {
+                let pane = self
+                    .state
+                    .tasks
+                    .entry(task_key.clone())
+                    .or_insert(TaskPane {
+                        title: task_key.clone(),
+                        status: "pending".to_string(),
+                        lines: VecDeque::new(),
+                    });
+                pane.lines.push_back(line);
+                while pane.lines.len() > MAX_TASK_LOG_LINES {
+                    pane.lines.pop_front();
+                }
+            }
+            DashboardEvent::TaskStatus { task_key, status } => {
+                let pane = self
+                    .state
+                    .tasks
+                    .entry(task_key.clone())
+                    .or_insert(TaskPane {
+                        title: task_key.clone(),
+                        status: status.clone(),
+                        lines: VecDeque::new(),
+                    });
+                pane.status = status;
+            }
+            DashboardEvent::UsageUpdated { windows } => {
+                self.state.usage_windows = windows;
+            }
+            DashboardEvent::GlobalLine { line } => {
+                self.state.global_lines.push_back(line);
+                while self.state.global_lines.len() > MAX_GLOBAL_LOG_LINES {
+                    self.state.global_lines.pop_front();
+                }
+            }
+        }
+    }
+
+    pub fn render(&mut self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.draw(|frame| draw_dashboard(frame, &self.state))?;
+        }
+        Ok(())
+    }
+
+    pub fn poll_quit_requested(&self) -> Result<bool> {
+        if !self.enabled {
+            return Ok(false);
+        }
+        if event::poll(Duration::from_millis(0))?
+            && let Event::Key(key) = event::read()?
+            && key.code == KeyCode::Char('q')
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        if let Some(mut terminal) = self.terminal.take() {
+            disable_raw_mode()?;
+            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+            terminal.show_cursor()?;
+        }
+        self.enabled = false;
+        Ok(())
+    }
+
+    pub fn disable(&mut self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl Drop for Dashboard {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+#[derive(Debug, Default)]
+struct DashboardState {
+    iteration: usize,
+    milestone_idx: usize,
+    milestone_description: String,
+    total_tasks: usize,
+    usage_windows: Vec<UsageWindowSnapshot>,
+    tasks: BTreeMap<String, TaskPane>,
+    global_lines: VecDeque<String>,
+}
+
+#[derive(Debug)]
+struct TaskPane {
+    title: String,
+    status: String,
+    lines: VecDeque<String>,
+}
+
+fn draw_dashboard(frame: &mut Frame<'_>, state: &DashboardState) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Min(6),
+            Constraint::Length(8),
+        ])
+        .split(frame.area());
+
+    let usage_text = if state.usage_windows.is_empty() {
+        "usage: n/a".to_string()
+    } else {
+        let parts = state
+            .usage_windows
+            .iter()
+            .map(|window| format!("{} {:.1}%", window.label, window.used_percent))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!("usage: {parts}")
+    };
+
+    let summary = Paragraph::new(vec![
+        Line::from(format!(
+            "Iteration {} | Milestone {} | Tasks {}",
+            state.iteration, state.milestone_idx, state.total_tasks
+        )),
+        Line::from(format!(
+            "Milestone: {}",
+            if state.milestone_description.is_empty() {
+                "<none>"
+            } else {
+                &state.milestone_description
+            }
+        )),
+        Line::from(usage_text),
+    ])
+    .block(
+        Block::default()
+            .title("Ralphd Orchestrator")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(summary, layout[0]);
+
+    draw_task_grid(frame, layout[1], state);
+
+    let global_text = state
+        .global_lines
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let footer = Paragraph::new(global_text)
+        .block(Block::default().title("Workflow Log").borders(Borders::ALL))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(footer, layout[2]);
+}
+
+fn draw_task_grid(frame: &mut Frame<'_>, area: Rect, state: &DashboardState) {
+    if state.tasks.is_empty() {
+        let empty = Paragraph::new("No active Codex threads")
+            .block(Block::default().title("Threads").borders(Borders::ALL));
+        frame.render_widget(empty, area);
+        return;
+    }
+
+    let task_count = state.tasks.len();
+    let cols = (task_count as f64).sqrt().ceil() as usize;
+    let cols = cols.max(1);
+    let rows = task_count.div_ceil(cols);
+
+    let row_constraints = vec![Constraint::Percentage((100 / rows.max(1)) as u16); rows];
+    let row_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(row_constraints)
+        .split(area);
+
+    let task_list: Vec<(&String, &TaskPane)> = state.tasks.iter().collect();
+    let mut index = 0usize;
+
+    for row_area in row_chunks.iter().copied() {
+        let col_constraints = vec![Constraint::Percentage((100 / cols.max(1)) as u16); cols];
+        let col_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(col_constraints)
+            .split(row_area);
+
+        for pane_area in col_chunks.iter().copied() {
+            if index >= task_list.len() {
+                break;
+            }
+            let (task_key, pane) = task_list[index];
+            index += 1;
+            let title = format!("{} [{}]", pane.title, pane.status);
+            let body = pane.lines.iter().cloned().collect::<Vec<_>>().join("\n");
+            let widget = Paragraph::new(body)
+                .block(
+                    Block::default()
+                        .title(title)
+                        .borders(Borders::ALL)
+                        .border_style(
+                            Style::default()
+                                .fg(color_for_status(&pane.status))
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, pane_area);
+            let _ = task_key;
+        }
+    }
+}
+
+fn color_for_status(status: &str) -> Color {
+    match status {
+        "running" => Color::Yellow,
+        "completed" => Color::Green,
+        "failed" => Color::Red,
+        "retrying" => Color::LightYellow,
+        _ => Color::White,
+    }
+}

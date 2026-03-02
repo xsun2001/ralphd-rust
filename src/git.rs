@@ -1,0 +1,155 @@
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use tokio::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Merged,
+    Conflict,
+}
+
+pub async fn ensure_has_commits(repo_root: &Path) -> Result<()> {
+    let output = run_git(repo_root, &["rev-parse", "--verify", "HEAD"]).await?;
+    if output.success {
+        return Ok(());
+    }
+    bail!("repository has no commits; create an initial commit before running orchestration")
+}
+
+pub async fn current_branch(repo_root: &Path) -> Result<String> {
+    let output = run_git(repo_root, &["branch", "--show-current"]).await?;
+    if !output.success {
+        bail!("failed reading current branch: {}", output.stderr.trim());
+    }
+    let branch = output.stdout.trim().to_string();
+    if branch.is_empty() {
+        bail!("not currently on a named branch");
+    }
+    Ok(branch)
+}
+
+pub async fn branch_exists(repo_root: &Path, branch: &str) -> Result<bool> {
+    let output = run_git(
+        repo_root,
+        &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .await?;
+    Ok(output.success)
+}
+
+pub async fn create_worktree(
+    repo_root: &Path,
+    base_branch: &str,
+    branch: &str,
+    worktree: &Path,
+) -> Result<()> {
+    let worktree_path = worktree
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid UTF-8 worktree path"))?;
+    let output = run_git(
+        repo_root,
+        &["worktree", "add", "-b", branch, worktree_path, base_branch],
+    )
+    .await?;
+    if !output.success {
+        bail!(
+            "failed creating worktree `{}`: {}",
+            worktree.display(),
+            output.stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+pub async fn remove_worktree(repo_root: &Path, worktree: &Path) -> Result<()> {
+    let worktree_path = worktree
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid UTF-8 worktree path"))?;
+    let output = run_git(repo_root, &["worktree", "remove", "--force", worktree_path]).await?;
+    if !output.success {
+        bail!(
+            "failed removing worktree `{}`: {}",
+            worktree.display(),
+            output.stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+pub async fn delete_branch(repo_root: &Path, branch: &str) -> Result<()> {
+    let output = run_git(repo_root, &["branch", "-d", branch]).await?;
+    if !output.success {
+        bail!(
+            "failed deleting branch `{branch}`: {}",
+            output.stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+pub async fn merge_branch(repo_root: &Path, branch: &str) -> Result<MergeOutcome> {
+    let output = run_git(repo_root, &["merge", "--no-ff", "--no-edit", branch]).await?;
+    if output.success {
+        return Ok(MergeOutcome::Merged);
+    }
+
+    let conflicts = unresolved_conflicts(repo_root).await?;
+    if conflicts.is_empty() {
+        bail!("failed merging branch `{branch}`: {}", output.stderr.trim());
+    }
+    Ok(MergeOutcome::Conflict)
+}
+
+pub async fn unresolved_conflicts(repo_root: &Path) -> Result<Vec<String>> {
+    let output = run_git(repo_root, &["diff", "--name-only", "--diff-filter=U"]).await?;
+    if !output.success {
+        bail!("failed checking merge conflicts: {}", output.stderr.trim());
+    }
+    let files = output
+        .stdout
+        .lines()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    Ok(files)
+}
+
+pub async fn finalize_merge_commit(repo_root: &Path) -> Result<()> {
+    let output = run_git(repo_root, &["commit", "--no-edit"]).await?;
+    if !output.success {
+        bail!(
+            "failed finalizing merge commit after conflict resolution: {}",
+            output.stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+pub async fn merge_in_progress(repo_root: &Path) -> Result<bool> {
+    let output = run_git(repo_root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).await?;
+    Ok(output.success)
+}
+
+pub async fn run_git(repo_root: &Path, args: &[&str]) -> Result<GitCommandOutput> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .output()
+        .await
+        .with_context(|| format!("failed running git {:?}", args))?;
+    Ok(GitCommandOutput {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct GitCommandOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
