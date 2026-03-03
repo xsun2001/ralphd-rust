@@ -176,6 +176,34 @@ pub async fn merge_in_progress(repo_root: &Path) -> Result<bool> {
     Ok(output.success)
 }
 
+pub async fn branch_merged_into_branch(
+    repo_root: &Path,
+    branch: &str,
+    target_branch: &str,
+) -> Result<bool> {
+    if !branch_exists(repo_root, branch).await? {
+        return Ok(false);
+    }
+    if !branch_exists(repo_root, target_branch).await? {
+        bail!("target branch `{target_branch}` does not exist");
+    }
+    let output = run_git(
+        repo_root,
+        &["merge-base", "--is-ancestor", branch, target_branch],
+    )
+    .await?;
+    if output.success {
+        return Ok(true);
+    }
+    if output.stderr.trim().is_empty() {
+        return Ok(false);
+    }
+    bail!(
+        "failed checking whether branch `{branch}` is merged into `{target_branch}`: {}",
+        output.stderr.trim()
+    )
+}
+
 pub async fn run_git(repo_root: &Path, args: &[&str]) -> Result<GitCommandOutput> {
     let output = Command::new("git")
         .arg("-C")

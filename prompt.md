@@ -5,7 +5,7 @@ You are an autonomous coding agent working on a software project.
 ## Your Task
 
 1. Read the PRD at `prd.json` (in the same directory as this file). Locate the task assigend to you.
-2. Check you're on the correct branch from PRD `task/M<milestone_idx>_T<task_idx>_<short_name>`. If not, check it out or create from main.
+2. Check you're on the correct branch from PRD `task/<short_name>`. If not, check it out or create from main.
 3. Implement that single task
 4. Run quality checks (e.g., typecheck, lint, test - use whatever your project requires)
 5. Update AGENTS.md files if you discover reusable patterns (see below)

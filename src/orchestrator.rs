@@ -21,7 +21,7 @@ use crate::config::RalphdConfig;
 use crate::dashboard::{
     Dashboard, DashboardEvent, TaskLineKind, TaskMetricsDelta, UsageWindowSnapshot,
 };
-use crate::git::{self, MergeOutcome};
+use crate::git;
 use crate::prd::{PrdDocument, Task};
 
 pub const DEFAULT_PROGRESS_FILE: &str = "progress.md";
@@ -236,14 +236,23 @@ pub async fn run(options: RunOptions) -> Result<()> {
                 let _ = dash_tx.send(DashboardEvent::GlobalLine {
                     line: "All task threads completed; starting merges.".to_string(),
                 });
-                merge_all_task_branches(
+                run_merger_agent_until_all_merged(
                     &options.repo_root,
                     &results,
+                    &base_branch,
+                    milestone_idx,
                     iteration,
                     &config,
                     dash_tx.clone(),
                     cancel_rx.clone(),
                     options.yolo,
+                )
+                .await?;
+                mark_milestone_finished(
+                    &options.repo_root,
+                    &options.prd_path,
+                    milestone_idx,
+                    dash_tx.clone(),
                 )
                 .await?;
 
@@ -351,7 +360,6 @@ struct TaskPlan {
 #[derive(Debug, Clone)]
 struct TaskRunResult {
     display_title: String,
-    short_name_slug: String,
     branch: String,
     worktree: PathBuf,
 }
@@ -506,7 +514,6 @@ async fn run_single_task(
                 });
                 return Ok(TaskRunResult {
                     display_title: plan.display_title.clone(),
-                    short_name_slug: plan.short_name_slug.clone(),
                     branch: plan.branch,
                     worktree: plan.worktree,
                 });
@@ -735,158 +742,232 @@ async fn handle_server_request(
     .await
 }
 
-async fn merge_all_task_branches(
+#[allow(clippy::too_many_arguments)]
+async fn run_merger_agent_until_all_merged(
     repo_root: &Path,
     task_results: &[TaskRunResult],
+    base_branch: &str,
+    milestone_idx: usize,
     iteration: usize,
     config: &RalphdConfig,
     dash_tx: UnboundedSender<DashboardEvent>,
     cancel_rx: watch::Receiver<bool>,
     yolo: bool,
 ) -> Result<()> {
-    for task in task_results {
+    let merge_task_key = format!("merge-I{iteration}");
+    let _ = dash_tx.send(DashboardEvent::TaskRegistered {
+        task_key: merge_task_key.clone(),
+        title: format!("Merger iteration {iteration}"),
+    });
+
+    let max_attempts = config.codex.retry_limit + 1;
+    for attempt in 1..=max_attempts {
         if is_cancelled(&cancel_rx) {
             bail!("interrupted by Ctrl-C");
         }
-        let max_conflict_attempts = config.codex.retry_limit + 1;
-        let mut conflict_attempt = 0usize;
-        let _ = dash_tx.send(DashboardEvent::GlobalLine {
-            line: format!("Merging `{}`", task.branch),
-        });
 
-        loop {
-            match git::merge_branch(repo_root, &task.branch).await? {
-                MergeOutcome::Merged => break,
-                MergeOutcome::Conflict => {
-                    conflict_attempt += 1;
-                    if conflict_attempt > max_conflict_attempts {
-                        bail!(
-                            "merge conflict on `{}` exceeded {} attempts",
-                            task.branch,
-                            max_conflict_attempts
-                        );
-                    }
-
-                    let conflicts = git::unresolved_conflicts(repo_root).await?;
-                    let _ = dash_tx.send(DashboardEvent::GlobalLine {
-                        line: format!(
-                            "Conflict while merging `{}`: {}",
-                            task.branch,
-                            conflicts.join(", ")
-                        ),
-                    });
-
-                    resolve_merge_conflicts(
-                        repo_root,
-                        &task.branch,
-                        &task.short_name_slug,
-                        iteration,
-                        config,
-                        dash_tx.clone(),
-                        cancel_rx.clone(),
-                        yolo,
-                    )
-                    .await?;
-
-                    let unresolved = git::unresolved_conflicts(repo_root).await?;
-                    if unresolved.is_empty() && git::merge_in_progress(repo_root).await? {
-                        git::finalize_merge_commit(repo_root).await?;
-                        let _ = dash_tx.send(DashboardEvent::GlobalLine {
-                            line: format!("Resolved and committed merge for `{}`", task.branch),
-                        });
-                    } else if !unresolved.is_empty() {
-                        let _ = dash_tx.send(DashboardEvent::GlobalLine {
-                            line: format!("Remaining conflicts: {}", unresolved.join(", ")),
-                        });
-                    }
-                }
-            }
+        let pending_branches =
+            collect_unmerged_task_branches(repo_root, task_results, base_branch).await?;
+        let merge_in_progress = git::merge_in_progress(repo_root).await?;
+        if pending_branches.is_empty() && !merge_in_progress {
+            let _ = dash_tx.send(DashboardEvent::TaskLine {
+                task_key: merge_task_key.clone(),
+                line: "All task branches are merged.".to_string(),
+                kind: TaskLineKind::System,
+            });
+            let _ = dash_tx.send(DashboardEvent::TaskStatus {
+                task_key: merge_task_key.clone(),
+                status: "completed".to_string(),
+            });
+            return Ok(());
         }
-    }
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-async fn resolve_merge_conflicts(
-    repo_root: &Path,
-    branch: &str,
-    short_name_slug: &str,
-    iteration: usize,
-    config: &RalphdConfig,
-    dash_tx: UnboundedSender<DashboardEvent>,
-    cancel_rx: watch::Receiver<bool>,
-    yolo: bool,
-) -> Result<()> {
-    if is_cancelled(&cancel_rx) {
-        bail!("interrupted by Ctrl-C");
-    }
-    let unresolved = git::unresolved_conflicts(repo_root).await?;
-    let conflict_text = if unresolved.is_empty() {
-        "(unknown conflict files)".to_string()
-    } else {
-        unresolved.join(", ")
-    };
-
-    let merge_task_key = format!("merge-{short_name_slug}");
-    let log_name = format!(
-        "merge_{}_{}_{}.jsonl",
-        short_name_slug,
-        iteration,
-        Utc::now().format("%Y%m%dT%H%M%S")
-    );
-    let log_path = repo_root.join("logs").join(log_name);
-    ensure_parent_dir(&log_path).await?;
-    let mut log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .await
-        .with_context(|| format!("failed opening merge log `{}`", log_path.display()))?;
-
-    let _ = dash_tx.send(DashboardEvent::TaskRegistered {
-        task_key: merge_task_key.clone(),
-        title: format!("Merge resolver {}", branch),
-    });
-    let _ = dash_tx.send(DashboardEvent::TaskStatus {
-        task_key: merge_task_key.clone(),
-        status: "running".to_string(),
-    });
-
-    let prompt = format!(
-        "You are resolving an active git merge conflict.\n\
-         Repository: {}\n\
-         Branch being merged: {}\n\
-         Conflicted files: {}\n\
-         Resolve conflicts, keep intended behavior from both sides, run relevant checks, stage files, and leave the repository ready to complete the merge. Do not run `git merge --abort`.",
-        repo_root.display(),
-        branch,
-        conflict_text
-    );
-
-    let status = run_codex_turn(
-        &merge_task_key,
-        &prompt,
-        repo_root,
-        &config.codex.merge_resolver_model,
-        config.codex.idle_timeout_secs,
-        &mut log_file,
-        dash_tx.clone(),
-        cancel_rx,
-        yolo,
-    )
-    .await?;
-
-    if status != "completed" {
         let _ = dash_tx.send(DashboardEvent::TaskStatus {
             task_key: merge_task_key.clone(),
-            status: "failed".to_string(),
+            status: if attempt == 1 {
+                "running".to_string()
+            } else {
+                "retrying".to_string()
+            },
         });
-        bail!("merge resolver turn ended with `{status}`");
+        let _ = dash_tx.send(DashboardEvent::TaskLine {
+            task_key: merge_task_key.clone(),
+            line: format!("Attempt {attempt}/{max_attempts}"),
+            kind: TaskLineKind::System,
+        });
+
+        let pending_text = if pending_branches.is_empty() {
+            "(none)".to_string()
+        } else {
+            pending_branches.join(", ")
+        };
+        let _ = dash_tx.send(DashboardEvent::TaskLine {
+            task_key: merge_task_key.clone(),
+            line: format!("Pending merges: {pending_text}"),
+            kind: TaskLineKind::System,
+        });
+
+        let log_name = format!(
+            "merge_iteration_{}_attempt_{}_{}.jsonl",
+            iteration,
+            attempt,
+            Utc::now().format("%Y%m%dT%H%M%S")
+        );
+        let log_path = repo_root.join("logs").join(log_name);
+        ensure_parent_dir(&log_path).await?;
+        let mut log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .await
+            .with_context(|| format!("failed opening merge log `{}`", log_path.display()))?;
+
+        let prompt = compose_merger_prompt(
+            repo_root,
+            base_branch,
+            milestone_idx,
+            &pending_branches,
+            merge_in_progress,
+        );
+        let status = run_codex_turn(
+            &merge_task_key,
+            &prompt,
+            repo_root,
+            &config.codex.merge_resolver_model,
+            config.codex.idle_timeout_secs,
+            &mut log_file,
+            dash_tx.clone(),
+            cancel_rx.clone(),
+            yolo,
+        )
+        .await?;
+
+        if status == "interrupted" {
+            bail!("interrupted by Ctrl-C");
+        }
+        if status != "completed" {
+            let _ = dash_tx.send(DashboardEvent::TaskLine {
+                task_key: merge_task_key.clone(),
+                line: format!("Merger turn ended with status `{status}`"),
+                kind: TaskLineKind::System,
+            });
+        }
     }
 
+    let remaining = collect_unmerged_task_branches(repo_root, task_results, base_branch).await?;
+    let merge_in_progress = git::merge_in_progress(repo_root).await?;
+    let mut details = Vec::new();
+    if !remaining.is_empty() {
+        details.push(format!("unmerged branches: {}", remaining.join(", ")));
+    }
+    if merge_in_progress {
+        let unresolved = git::unresolved_conflicts(repo_root).await?;
+        if unresolved.is_empty() {
+            details.push("merge still in progress".to_string());
+        } else {
+            details.push(format!("conflicts: {}", unresolved.join(", ")));
+        }
+    }
+    let detail = if details.is_empty() {
+        "merge verification failed".to_string()
+    } else {
+        details.join(" | ")
+    };
     let _ = dash_tx.send(DashboardEvent::TaskStatus {
-        task_key: merge_task_key,
-        status: "completed".to_string(),
+        task_key: merge_task_key.clone(),
+        status: "failed".to_string(),
+    });
+    bail!(
+        "merger agent did not finish after {} attempts: {}",
+        max_attempts,
+        detail
+    )
+}
+
+async fn collect_unmerged_task_branches(
+    repo_root: &Path,
+    task_results: &[TaskRunResult],
+    base_branch: &str,
+) -> Result<Vec<String>> {
+    let mut pending = Vec::new();
+    for task in task_results {
+        if !git::branch_merged_into_branch(repo_root, &task.branch, base_branch).await? {
+            pending.push(task.branch.clone());
+        }
+    }
+    Ok(pending)
+}
+
+fn compose_merger_prompt(
+    repo_root: &Path,
+    base_branch: &str,
+    milestone_idx: usize,
+    pending_branches: &[String],
+    merge_in_progress: bool,
+) -> String {
+    let branches_text = if pending_branches.is_empty() {
+        "(none; finalize any in-progress merge)".to_string()
+    } else {
+        pending_branches.join(", ")
+    };
+    format!(
+        r#"# Merge Agent Instructions
+
+         You are "Linus Torvalds" for this repository.
+         You are going to make this project move to next milestone by integrating all task branches of current milestone.
+         
+         ## Procedure
+
+         - Read possible `AGENTS.md` to understand the codebase and remember the guidelines & patterns.
+         - Read the PRD at `prd.json` to understand the goals of current assigned milestone and tasks to be merged.
+         - Merge each branch `task/<name>` one by one from its worktree at `worktree/<name>`.
+         - After all branches are merged, run required lints, checks, tests to ensure the success criteria of current milestone.
+         - Append your progress to `progress.md`. Update the PRD to set `finished: true` for the completed milestone.
+         - Make sure all branches merged, all tests passed and git status is clean before stopping.
+         
+         ## Requirements:
+         1) Merge each listed branch into the current branch one by one.
+         2) If conflicts happen, resolve them and complete the merge commit.
+         3) Repeat until every listed branch is fully merged.
+         4) Leave the repository with no active merge in progress.
+         5) Do not delete any branches or worktrees.
+         6) Do not run `git merge --abort`.
+         7) Run relevant checks when needed after conflict resolution.
+         8) Stop only when all merges are complete and clean.
+         
+         ## Context (IMPORTANT)
+         - Repo root: {}
+         - Base branch to merge into: {}
+         - Milestone Index: {}
+         - Merge in progress: {}
+         - Pending branches: {}
+         "#,
+        repo_root.display(),
+        base_branch,
+        milestone_idx,
+        merge_in_progress,
+        branches_text
+    )
+}
+
+async fn mark_milestone_finished(
+    repo_root: &Path,
+    prd_path: &Path,
+    milestone_idx: usize,
+    dash_tx: UnboundedSender<DashboardEvent>,
+) -> Result<()> {
+    let prd_path = absolute_path(repo_root, prd_path);
+    let mut prd = PrdDocument::load(&prd_path)?;
+    let milestone = prd
+        .milestones
+        .get_mut(milestone_idx)
+        .ok_or_else(|| anyhow!("invalid milestone index {milestone_idx}"))?;
+    if !milestone.finished {
+        milestone.finished = true;
+        prd.write_pretty(&prd_path)?;
+    }
+    let _ = dash_tx.send(DashboardEvent::GlobalLine {
+        line: format!("Marked milestone {} as finished.", milestone_idx + 1),
     });
     Ok(())
 }
@@ -897,8 +978,12 @@ async fn cleanup_worktrees_and_branches(
     dash_tx: UnboundedSender<DashboardEvent>,
 ) -> Result<()> {
     for task in task_results {
-        git::remove_worktree(repo_root, &task.worktree).await?;
-        git::delete_branch(repo_root, &task.branch).await?;
+        if task.worktree.exists() {
+            git::remove_worktree(repo_root, &task.worktree).await?;
+        }
+        if git::branch_exists(repo_root, &task.branch).await? {
+            git::delete_branch(repo_root, &task.branch).await?;
+        }
         let _ = dash_tx.send(DashboardEvent::GlobalLine {
             line: format!("Cleaned {}", task.display_title),
         });
@@ -1192,7 +1277,7 @@ fn format_monitored_item_line(method: &str, params: &Value) -> Option<MonitoredT
     let item = params.get("item").unwrap_or(&Value::Null);
     let item_type_key = item
         .get("type")
-        .and_then(|v| v.as_str())
+        .and_then(|v: &Value| v.as_str())
         .map(normalize_item_type)
         .unwrap_or_else(|| "unknown".to_string());
 
@@ -1204,17 +1289,9 @@ fn format_monitored_item_line(method: &str, params: &Value) -> Option<MonitoredT
                 TaskLineKind::User,
             )
         }
-        ("item/started", "reasoning") => (
-            "[reasoning] [in_progress]".to_string(),
-            TaskLineKind::Reasoning,
-        ),
         ("item/completed", "reasoning") => {
-            let summary = extract_reasoning_summary(item)
-                .unwrap_or_else(|| "<summary unavailable>".to_string());
-            (
-                format!("[reasoning] [completed]: {}", clean_text(&summary, 220)),
-                TaskLineKind::Reasoning,
-            )
+            let summary = extract_reasoning_summary(item)?;
+            (clean_text(&summary, 220), TaskLineKind::Reasoning)
         }
         ("item/completed", "agentmessage") => {
             let message = extract_message_text(item).unwrap_or_else(|| "<message>".to_string());
@@ -1279,14 +1356,41 @@ fn extract_message_text(item: &Value) -> Option<String> {
 
 fn extract_reasoning_summary(item: &Value) -> Option<String> {
     item.get("summary")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
+        .and_then(summary_value_to_text)
         .or_else(|| {
             item.get("text")
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string)
         })
         .or_else(|| first_text_from_content(item))
+}
+
+fn summary_value_to_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then_some(trimmed.to_string());
+    }
+    let parts = value
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .as_str()
+                        .or_else(|| entry.get("text").and_then(|v| v.as_str()))
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(ToString::to_string)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
 }
 
 fn extract_command_text(item: &Value) -> Option<String> {
@@ -1466,5 +1570,36 @@ mod tests {
         assert_eq!(delta.context_ratio, Some(0.25));
         assert_eq!(delta.primary_ratio, Some(61.5));
         assert_eq!(delta.secondary_ratio, Some(23.0));
+    }
+
+    #[test]
+    fn formats_reasoning_completed_from_summary_array_without_status_tags() {
+        let notification = ServerNotification {
+            method: "item/completed".to_string(),
+            params: json!({
+                "item": {
+                    "type": "reasoning",
+                    "summary": ["**Checking dependency presence**"]
+                }
+            }),
+        };
+        let formatted = format_monitored_notification(&notification).expect("line expected");
+        assert_eq!(formatted.kind, TaskLineKind::Reasoning);
+        assert!(formatted.text.contains("Checking dependency presence"));
+        assert!(!formatted.text.contains("[in_progress]"));
+        assert!(!formatted.text.contains("[completed]"));
+    }
+
+    #[test]
+    fn skips_reasoning_started_line() {
+        let notification = ServerNotification {
+            method: "item/started".to_string(),
+            params: json!({
+                "item": {
+                    "type": "reasoning"
+                }
+            }),
+        };
+        assert!(format_monitored_notification(&notification).is_none());
     }
 }
