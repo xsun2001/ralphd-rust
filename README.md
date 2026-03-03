@@ -38,9 +38,9 @@ cargo run -- run --max-iterations 3
 For each iteration, `ralphd`:
 - picks the first incomplete milestone and all incomplete tasks in it
 - creates per-task branch/worktree:
-  - branch: `task/M<milestone_idx>_T<task_idx>_<short_name>`
-  - worktree: `worktree/M<milestone_idx>_T<task_idx>_<short_name>`
-- starts one Codex app-server thread per task with prompt metadata appended to `prompt.txt`
+  - branch: `task/<short_name>`
+  - worktree: `worktree/<short_name>`
+- starts one Codex app-server thread per task with prompt metadata appended to `prompt.md`
 - retries a task when no events arrive for `idle_timeout_secs` (default `300`) up to `retry_limit` (default `3`)
 - merges finished task branches into current branch
 - if merge conflicts occur, starts a dedicated conflict-resolver Codex thread and repeats merge/resolve until clean
@@ -68,8 +68,8 @@ windows_mins = [300, 10080] # 5h and weekly
 ## Logs and TUI
 
 - Raw notification/request events are written to:
-  - `logs/M<milestone_idx>_T<task_idx>_<datetime>.jsonl`
-  - merge resolver logs: `logs/merge_M<milestone_idx>_iter<iteration>_<datetime>.jsonl`
+  - `logs/<short_name>_<datetime>.jsonl`
+  - merge resolver logs: `logs/merge_<short_name>_<iteration>_<datetime>.jsonl`
 - Live `ratatui` dashboard:
   - auto-split panes for active threads
   - per-thread rich event stream

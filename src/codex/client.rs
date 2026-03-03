@@ -22,6 +22,11 @@ use crate::codex::protocol::{
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
+#[derive(Debug, Clone, Default)]
+pub struct CodexSpawnOptions {
+    pub yolo: bool,
+}
+
 pub struct CodexAppServer {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
@@ -35,7 +40,15 @@ pub struct CodexAppServer {
 
 impl CodexAppServer {
     pub async fn spawn() -> Result<Self> {
-        let mut child = Command::new("codex")
+        Self::spawn_with_options(CodexSpawnOptions::default()).await
+    }
+
+    pub async fn spawn_with_options(options: CodexSpawnOptions) -> Result<Self> {
+        let mut command = Command::new("codex");
+        if options.yolo {
+            command.arg("--yolo");
+        }
+        let mut child = command
             .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -228,6 +241,13 @@ impl CodexAppServer {
             .ok_or_else(|| anyhow!("missing result for `{method}`"))?;
         serde_json::from_value(result_value)
             .with_context(|| format!("failed to decode result for `{method}`"))
+    }
+}
+
+impl Drop for CodexAppServer {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        let _ = self.child.start_kill();
     }
 }
 

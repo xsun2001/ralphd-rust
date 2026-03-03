@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use ralphd::codex::client::CodexAppServer;
+use ralphd::codex::client::{CodexAppServer, CodexSpawnOptions};
 use ralphd::codex::protocol::{
     ClientInfo, InitializeCapabilities, InitializeParams, ThreadStartParams, TurnStartParams,
 };
 use ralphd::orchestrator::{
-    DEFAULT_PROGRESS_FILE, DEFAULT_PROMPT_FILE, InitOptions, RunOptions, init_files, run,
+    DEFAULT_PROGRESS_FILE, DEFAULT_PROMPT_FILE, InitOptions, RunOptions, clean_task_artifacts,
+    init_files, run,
 };
 use ralphd::prd::DEFAULT_PRD_FILE;
 use tokio::time::timeout;
@@ -30,6 +31,7 @@ struct Cli {
 enum Commands {
     Init(InitArgs),
     Run(RunArgs),
+    Clean,
     CodexSmoke(CodexSmokeArgs),
 }
 
@@ -55,10 +57,12 @@ struct RunArgs {
     progress: PathBuf,
     #[arg(long, default_value = "ralphd.toml")]
     config: PathBuf,
-    #[arg(long)]
+    #[arg(short = 'N', long)]
     max_iterations: Option<usize>,
     #[arg(long, default_value_t = false)]
     no_tui: bool,
+    #[arg(long, default_value_t = false)]
+    yolo: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -74,6 +78,8 @@ struct CodexSmokeArgs {
     cwd: Option<PathBuf>,
     #[arg(long, default_value_t = true)]
     stream_events: bool,
+    #[arg(long, default_value_t = false)]
+    yolo: bool,
 }
 
 #[tokio::main]
@@ -83,6 +89,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Init(args) => init(args).await,
         Commands::Run(args) => orchestrate(args).await,
+        Commands::Clean => clean().await,
         Commands::CodexSmoke(args) => codex_smoke(args).await,
     }
 }
@@ -107,12 +114,30 @@ async fn orchestrate(args: RunArgs) -> Result<()> {
         config_path: Some(args.config),
         max_iterations: args.max_iterations,
         tui: !args.no_tui,
+        yolo: args.yolo,
     })
     .await
 }
 
+async fn clean() -> Result<()> {
+    let repo_root = std::env::current_dir()?;
+    let report = clean_task_artifacts(&repo_root).await?;
+    println!("removed_worktrees={}", report.removed_worktrees.len());
+    for path in report.removed_worktrees {
+        println!("worktree_removed={}", path.display());
+    }
+    println!("removed_branches={}", report.removed_branches.len());
+    for branch in report.removed_branches {
+        println!("branch_removed={branch}");
+    }
+    if !report.skipped_branches.is_empty() {
+        println!("skipped_branches={}", report.skipped_branches.join(","));
+    }
+    Ok(())
+}
+
 async fn codex_smoke(args: CodexSmokeArgs) -> Result<()> {
-    let server = CodexAppServer::spawn().await?;
+    let server = CodexAppServer::spawn_with_options(CodexSpawnOptions { yolo: args.yolo }).await?;
     let mut notifications = server.subscribe_notifications();
 
     let init_result = server
@@ -140,7 +165,11 @@ async fn codex_smoke(args: CodexSmokeArgs) -> Result<()> {
             model: Some(args.model.clone()),
             cwd: cwd.clone(),
             approval_policy: Some("never".to_string()),
-            sandbox: Some("workspace-write".to_string()),
+            sandbox: Some(if args.yolo {
+                "danger-full-access".to_string()
+            } else {
+                "workspace-write".to_string()
+            }),
             personality: None,
         })
         .await?;
@@ -160,21 +189,31 @@ async fn codex_smoke(args: CodexSmokeArgs) -> Result<()> {
     println!("turn_id={}", turn.turn.id);
 
     if args.stream_events {
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
         loop {
-            match timeout(Duration::from_secs(90), notifications.recv()).await {
-                Ok(Ok(notification)) => {
-                    println!(
-                        "event={} params={}",
-                        notification.method, notification.params
-                    );
-                    if notification.method == "turn/completed" {
-                        break;
-                    }
-                }
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    println!("timed out waiting for notifications");
+            tokio::select! {
+                _ = &mut ctrl_c => {
+                    println!("received Ctrl-C, shutting down app-server");
                     break;
+                }
+                recv = timeout(Duration::from_secs(90), notifications.recv()) => {
+                    match recv {
+                        Ok(Ok(notification)) => {
+                            println!(
+                                "event={} params={}",
+                                notification.method, notification.params
+                            );
+                            if notification.method == "turn/completed" {
+                                break;
+                            }
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            println!("timed out waiting for notifications");
+                            break;
+                        }
+                    }
                 }
             }
         }

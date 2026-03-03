@@ -25,6 +25,23 @@ pub struct UsageWindowSnapshot {
     pub resets_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TaskMetricsDelta {
+    pub total_tokens: Option<u64>,
+    pub model_context_window: Option<u64>,
+    pub primary_ratio: Option<f64>,
+    pub secondary_ratio: Option<f64>,
+}
+
+impl TaskMetricsDelta {
+    pub fn is_empty(&self) -> bool {
+        self.total_tokens.is_none()
+            && self.model_context_window.is_none()
+            && self.primary_ratio.is_none()
+            && self.secondary_ratio.is_none()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DashboardEvent {
     Iteration {
@@ -44,6 +61,10 @@ pub enum DashboardEvent {
     TaskStatus {
         task_key: String,
         status: String,
+    },
+    TaskMetrics {
+        task_key: String,
+        delta: TaskMetricsDelta,
     },
     UsageUpdated {
         windows: Vec<UsageWindowSnapshot>,
@@ -100,6 +121,10 @@ impl Dashboard {
                     title,
                     status: "pending".to_string(),
                     lines: VecDeque::new(),
+                    total_tokens: None,
+                    model_context_window: None,
+                    primary_ratio: None,
+                    secondary_ratio: None,
                 });
             }
             DashboardEvent::TaskLine { task_key, line } => {
@@ -111,6 +136,10 @@ impl Dashboard {
                         title: task_key.clone(),
                         status: "pending".to_string(),
                         lines: VecDeque::new(),
+                        total_tokens: None,
+                        model_context_window: None,
+                        primary_ratio: None,
+                        secondary_ratio: None,
                     });
                 pane.lines.push_back(line);
                 while pane.lines.len() > MAX_TASK_LOG_LINES {
@@ -126,8 +155,39 @@ impl Dashboard {
                         title: task_key.clone(),
                         status: status.clone(),
                         lines: VecDeque::new(),
+                        total_tokens: None,
+                        model_context_window: None,
+                        primary_ratio: None,
+                        secondary_ratio: None,
                     });
                 pane.status = status;
+            }
+            DashboardEvent::TaskMetrics { task_key, delta } => {
+                let pane = self
+                    .state
+                    .tasks
+                    .entry(task_key.clone())
+                    .or_insert(TaskPane {
+                        title: task_key,
+                        status: "pending".to_string(),
+                        lines: VecDeque::new(),
+                        total_tokens: None,
+                        model_context_window: None,
+                        primary_ratio: None,
+                        secondary_ratio: None,
+                    });
+                if let Some(value) = delta.total_tokens {
+                    pane.total_tokens = Some(value);
+                }
+                if let Some(value) = delta.model_context_window {
+                    pane.model_context_window = Some(value);
+                }
+                if let Some(value) = delta.primary_ratio {
+                    pane.primary_ratio = Some(value);
+                }
+                if let Some(value) = delta.secondary_ratio {
+                    pane.secondary_ratio = Some(value);
+                }
             }
             DashboardEvent::UsageUpdated { windows } => {
                 self.state.usage_windows = windows;
@@ -201,6 +261,10 @@ struct TaskPane {
     title: String,
     status: String,
     lines: VecDeque<String>,
+    total_tokens: Option<u64>,
+    model_context_window: Option<u64>,
+    primary_ratio: Option<f64>,
+    secondary_ratio: Option<f64>,
 }
 
 fn draw_dashboard(frame: &mut Frame<'_>, state: &DashboardState) {
@@ -297,7 +361,12 @@ fn draw_task_grid(frame: &mut Frame<'_>, area: Rect, state: &DashboardState) {
             }
             let (task_key, pane) = task_list[index];
             index += 1;
-            let title = format!("{} [{}]", pane.title, pane.status);
+            let title = format!(
+                "{} [{}] {}",
+                pane.title,
+                pane.status,
+                format_panel_metrics(pane)
+            );
             let body = pane.lines.iter().cloned().collect::<Vec<_>>().join("\n");
             let widget = Paragraph::new(body)
                 .block(
@@ -315,6 +384,28 @@ fn draw_task_grid(frame: &mut Frame<'_>, area: Rect, state: &DashboardState) {
             let _ = task_key;
         }
     }
+}
+
+fn format_panel_metrics(pane: &TaskPane) -> String {
+    let token = match (pane.total_tokens, pane.model_context_window) {
+        (Some(total), Some(context)) if context > 0 => {
+            let ratio = (total as f64 / context as f64) * 100.0;
+            format!("({total}/{context}, {ratio:.1}%)")
+        }
+        (Some(total), Some(context)) => format!("({total}/{context}, -)"),
+        _ => "(-/-, -)".to_string(),
+    };
+
+    let primary = pane
+        .primary_ratio
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| "-".to_string());
+    let secondary = pane
+        .secondary_ratio
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| "-".to_string());
+
+    format!("tok{token} rl({primary}, {secondary})")
 }
 
 fn color_for_status(status: &str) -> Color {

@@ -1,27 +1,30 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
+use serde_json::Value;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Interval, interval};
 
-use crate::codex::client::CodexAppServer;
+use crate::codex::client::{CodexAppServer, CodexSpawnOptions};
 use crate::codex::protocol::{
     AccountRateLimitsReadResult, ClientInfo, InitializeCapabilities, InitializeParams,
     JsonRpcServerRequest, RateLimitWindow, ServerNotification, ThreadStartParams, TurnStartParams,
 };
 use crate::config::RalphdConfig;
-use crate::dashboard::{Dashboard, DashboardEvent, UsageWindowSnapshot};
+use crate::dashboard::{Dashboard, DashboardEvent, TaskMetricsDelta, UsageWindowSnapshot};
 use crate::git::{self, MergeOutcome};
 use crate::prd::{PrdDocument, Task};
 
 pub const DEFAULT_PROGRESS_FILE: &str = "progress.md";
-pub const DEFAULT_PROMPT_FILE: &str = "prompt.txt";
+pub const DEFAULT_PROMPT_FILE: &str = "prompt.md";
+pub const TASK_BRANCH_PREFIX: &str = "task/";
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -32,6 +35,7 @@ pub struct RunOptions {
     pub config_path: Option<PathBuf>,
     pub max_iterations: Option<usize>,
     pub tui: bool,
+    pub yolo: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -103,9 +107,23 @@ pub async fn run(options: RunOptions) -> Result<()> {
 
     let mut dashboard = Dashboard::new(options.tui)?;
     let (dash_tx, mut dash_rx) = unbounded_channel();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = cancel_tx.send(true);
+        }
+    });
 
     let mut iteration = 0usize;
     loop {
+        if is_cancelled(&cancel_rx) {
+            let _ = dash_tx.send(DashboardEvent::GlobalLine {
+                line: "Interrupted by Ctrl-C.".to_string(),
+            });
+            pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
+            break;
+        }
+
         if dashboard.poll_quit_requested()? {
             dashboard.disable()?;
         }
@@ -169,6 +187,7 @@ pub async fn run(options: RunOptions) -> Result<()> {
                 &prompt_template,
             )?);
         }
+        assert_unique_short_names(&plans)?;
 
         for plan in &plans {
             if plan.worktree.exists() {
@@ -205,6 +224,8 @@ pub async fn run(options: RunOptions) -> Result<()> {
             dash_tx.clone(),
             &mut dashboard,
             &mut dash_rx,
+            cancel_rx.clone(),
+            options.yolo,
         )
         .await;
 
@@ -216,16 +237,24 @@ pub async fn run(options: RunOptions) -> Result<()> {
                 merge_all_task_branches(
                     &options.repo_root,
                     &results,
-                    milestone_idx + 1,
                     iteration,
                     &config,
                     dash_tx.clone(),
+                    cancel_rx.clone(),
+                    options.yolo,
                 )
                 .await?;
 
                 cleanup_worktrees_and_branches(&options.repo_root, &results, dash_tx.clone())
                     .await?;
-                let usage = read_usage_snapshot(&options.repo_root, &config).await?;
+                if is_cancelled(&cancel_rx) {
+                    let _ = dash_tx.send(DashboardEvent::GlobalLine {
+                        line: "Interrupted by Ctrl-C.".to_string(),
+                    });
+                    pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
+                    break;
+                }
+                let usage = read_usage_snapshot(&options.repo_root, &config, options.yolo).await?;
                 let _ = dash_tx.send(DashboardEvent::UsageUpdated {
                     windows: usage.windows.clone(),
                 });
@@ -245,6 +274,7 @@ pub async fn run(options: RunOptions) -> Result<()> {
                     line: format!("Task execution failed: {error:#}"),
                 });
                 pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
+                signal_task.abort();
                 return Err(error);
             }
         }
@@ -254,13 +284,62 @@ pub async fn run(options: RunOptions) -> Result<()> {
 
     pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
     dashboard.finish()?;
+    signal_task.abort();
     Ok(())
+}
+
+#[derive(Debug, Default)]
+pub struct CleanReport {
+    pub removed_worktrees: Vec<PathBuf>,
+    pub removed_branches: Vec<String>,
+    pub skipped_branches: Vec<String>,
+}
+
+pub async fn clean_task_artifacts(repo_root: &Path) -> Result<CleanReport> {
+    let mut report = CleanReport::default();
+    let root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+
+    let worktrees = git::list_worktrees(repo_root).await?;
+    for worktree in worktrees {
+        let Some(branch) = worktree.branch.as_deref() else {
+            continue;
+        };
+        if !branch.starts_with(TASK_BRANCH_PREFIX) {
+            continue;
+        }
+        let path = worktree
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| worktree.path.clone());
+        if path == root {
+            report.skipped_branches.push(branch.to_string());
+            continue;
+        }
+        git::remove_worktree(repo_root, &worktree.path).await?;
+        report.removed_worktrees.push(worktree.path);
+    }
+
+    let current = git::current_branch(repo_root).await?;
+    let branches = git::list_local_branches_with_prefix(repo_root, TASK_BRANCH_PREFIX).await?;
+    for branch in branches {
+        if branch == current {
+            report.skipped_branches.push(branch);
+            continue;
+        }
+        git::delete_branch_force(repo_root, &branch).await?;
+        report.removed_branches.push(branch);
+    }
+
+    Ok(report)
 }
 
 #[derive(Debug, Clone)]
 struct TaskPlan {
     task_key: String,
     display_title: String,
+    short_name_slug: String,
     prompt: String,
     branch: String,
     worktree: PathBuf,
@@ -270,6 +349,7 @@ struct TaskPlan {
 #[derive(Debug, Clone)]
 struct TaskRunResult {
     display_title: String,
+    short_name_slug: String,
     branch: String,
     worktree: PathBuf,
 }
@@ -291,11 +371,14 @@ fn build_task_plan(
 ) -> Result<TaskPlan> {
     let m = milestone_idx + 1;
     let t = task_idx + 1;
-    let slug = slugify(&task.short_name);
-    let suffix = format!("M{m}_T{t}_{slug}");
-    let branch = format!("task/{suffix}");
-    let worktree = repo_root.join("worktree").join(suffix.clone());
-    let log_name = format!("M{m}_T{t}_{}.jsonl", Utc::now().format("%Y%m%dT%H%M%S"));
+    let short_name_slug = slugify(&task.short_name);
+    let branch = format!("task/{short_name_slug}");
+    let worktree = repo_root.join("worktree").join(short_name_slug.clone());
+    let log_name = format!(
+        "{}_{}.jsonl",
+        short_name_slug,
+        Utc::now().format("%Y%m%dT%H%M%S")
+    );
     let log_path = repo_root.join("logs").join(log_name);
     let task_key = format!("M{m}.T{t}");
     let display_title = format!("M{m} T{t} {}", task.short_name);
@@ -304,6 +387,7 @@ fn build_task_plan(
     Ok(TaskPlan {
         task_key,
         display_title,
+        short_name_slug,
         prompt,
         branch,
         worktree,
@@ -317,12 +401,16 @@ async fn run_tasks_for_iteration(
     dash_tx: UnboundedSender<DashboardEvent>,
     dashboard: &mut Dashboard,
     dash_rx: &mut UnboundedReceiver<DashboardEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+    yolo: bool,
 ) -> Result<Vec<TaskRunResult>> {
     let mut join_set = JoinSet::new();
     for plan in plans {
         let config = config.clone();
         let dash_tx = dash_tx.clone();
-        join_set.spawn(async move { run_single_task(plan, config, dash_tx).await });
+        let cancel_rx = cancel_rx.clone();
+        join_set
+            .spawn(async move { run_single_task(plan, config, dash_tx, cancel_rx, yolo).await });
     }
 
     let mut results = Vec::new();
@@ -341,6 +429,13 @@ async fn run_tasks_for_iteration(
                     results.push(outcome);
                 }
             }
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && is_cancelled(&cancel_rx) {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    bail!("interrupted by Ctrl-C");
+                }
+            }
             _ = tick.tick() => {
                 if dashboard.poll_quit_requested()? {
                     dashboard.disable()?;
@@ -357,6 +452,8 @@ async fn run_single_task(
     plan: TaskPlan,
     config: RalphdConfig,
     dash_tx: UnboundedSender<DashboardEvent>,
+    cancel_rx: watch::Receiver<bool>,
+    yolo: bool,
 ) -> Result<TaskRunResult> {
     ensure_parent_dir(&plan.log_path).await?;
     let mut log_file = OpenOptions::new()
@@ -368,6 +465,10 @@ async fn run_single_task(
 
     let max_attempts = config.codex.retry_limit + 1;
     for attempt in 1..=max_attempts {
+        if is_cancelled(&cancel_rx) {
+            bail!("interrupted by Ctrl-C");
+        }
+
         let _ = dash_tx.send(DashboardEvent::TaskStatus {
             task_key: plan.task_key.clone(),
             status: if attempt == 1 {
@@ -389,6 +490,8 @@ async fn run_single_task(
             config.codex.idle_timeout_secs,
             &mut log_file,
             dash_tx.clone(),
+            cancel_rx.clone(),
+            yolo,
         )
         .await;
 
@@ -400,11 +503,15 @@ async fn run_single_task(
                 });
                 return Ok(TaskRunResult {
                     display_title: plan.display_title.clone(),
+                    short_name_slug: plan.short_name_slug.clone(),
                     branch: plan.branch,
                     worktree: plan.worktree,
                 });
             }
             Ok(turn_status) => {
+                if turn_status == "interrupted" {
+                    bail!("interrupted by Ctrl-C");
+                }
                 let _ = dash_tx.send(DashboardEvent::TaskLine {
                     task_key: plan.task_key.clone(),
                     line: format!("Turn ended with status `{turn_status}`"),
@@ -430,6 +537,7 @@ async fn run_single_task(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_codex_turn(
     task_key: &str,
     prompt: &str,
@@ -438,8 +546,14 @@ async fn run_codex_turn(
     idle_timeout_secs: u64,
     log_file: &mut tokio::fs::File,
     dash_tx: UnboundedSender<DashboardEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+    yolo: bool,
 ) -> Result<String> {
-    let server = CodexAppServer::spawn().await?;
+    if is_cancelled(&cancel_rx) {
+        return Ok("interrupted".to_string());
+    }
+
+    let server = CodexAppServer::spawn_with_options(CodexSpawnOptions { yolo }).await?;
     let mut notifications = server.subscribe_notifications();
     let mut server_requests = server.subscribe_server_requests();
 
@@ -469,7 +583,11 @@ async fn run_codex_turn(
             model: Some(model.to_string()),
             cwd: Some(cwd.to_string_lossy().to_string()),
             approval_policy: Some("never".to_string()),
-            sandbox: Some("workspace-write".to_string()),
+            sandbox: Some(if yolo {
+                "danger-full-access".to_string()
+            } else {
+                "workspace-write".to_string()
+            }),
             personality: None,
         })
         .await?;
@@ -522,11 +640,21 @@ async fn run_codex_turn(
                     }),
                 ).await?;
 
-                let text = format_notification(&notification);
-                let _ = dash_tx.send(DashboardEvent::TaskLine {
-                    task_key: task_key.to_string(),
-                    line: text,
-                });
+                let metrics = extract_task_metrics_delta(&notification);
+                if !metrics.is_empty() {
+                    let _ = dash_tx.send(DashboardEvent::TaskMetrics {
+                        task_key: task_key.to_string(),
+                        delta: metrics,
+                    });
+                }
+
+                if should_emit_notification_line(&notification) {
+                    let text = format_notification(&notification);
+                    let _ = dash_tx.send(DashboardEvent::TaskLine {
+                        task_key: task_key.to_string(),
+                        line: text,
+                    });
+                }
 
                 if notification.method == "turn/completed" {
                     break extract_turn_status(&notification).unwrap_or_else(|| "completed".to_string());
@@ -536,6 +664,15 @@ async fn run_codex_turn(
                 if let Ok(request) = request {
                     last_activity = Instant::now();
                     handle_server_request(&server, request, task_key, &dash_tx, log_file).await?;
+                }
+            }
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && is_cancelled(&cancel_rx) {
+                    let _ = dash_tx.send(DashboardEvent::TaskLine {
+                        task_key: task_key.to_string(),
+                        line: "Interrupted by Ctrl-C.".to_string(),
+                    });
+                    break "interrupted".to_string();
                 }
             }
             _ = tick_once(&mut ticker) => {
@@ -591,12 +728,16 @@ async fn handle_server_request(
 async fn merge_all_task_branches(
     repo_root: &Path,
     task_results: &[TaskRunResult],
-    milestone_idx: usize,
     iteration: usize,
     config: &RalphdConfig,
     dash_tx: UnboundedSender<DashboardEvent>,
+    cancel_rx: watch::Receiver<bool>,
+    yolo: bool,
 ) -> Result<()> {
     for task in task_results {
+        if is_cancelled(&cancel_rx) {
+            bail!("interrupted by Ctrl-C");
+        }
         let max_conflict_attempts = config.codex.retry_limit + 1;
         let mut conflict_attempt = 0usize;
         let _ = dash_tx.send(DashboardEvent::GlobalLine {
@@ -628,10 +769,12 @@ async fn merge_all_task_branches(
                     resolve_merge_conflicts(
                         repo_root,
                         &task.branch,
-                        milestone_idx,
+                        &task.short_name_slug,
                         iteration,
                         config,
                         dash_tx.clone(),
+                        cancel_rx.clone(),
+                        yolo,
                     )
                     .await?;
 
@@ -653,14 +796,20 @@ async fn merge_all_task_branches(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_merge_conflicts(
     repo_root: &Path,
     branch: &str,
-    milestone_idx: usize,
+    short_name_slug: &str,
     iteration: usize,
     config: &RalphdConfig,
     dash_tx: UnboundedSender<DashboardEvent>,
+    cancel_rx: watch::Receiver<bool>,
+    yolo: bool,
 ) -> Result<()> {
+    if is_cancelled(&cancel_rx) {
+        bail!("interrupted by Ctrl-C");
+    }
     let unresolved = git::unresolved_conflicts(repo_root).await?;
     let conflict_text = if unresolved.is_empty() {
         "(unknown conflict files)".to_string()
@@ -668,9 +817,11 @@ async fn resolve_merge_conflicts(
         unresolved.join(", ")
     };
 
-    let merge_task_key = format!("merge-M{milestone_idx}-{branch}");
+    let merge_task_key = format!("merge-{short_name_slug}");
     let log_name = format!(
-        "merge_M{milestone_idx}_iter{iteration}_{}.jsonl",
+        "merge_{}_{}_{}.jsonl",
+        short_name_slug,
+        iteration,
         Utc::now().format("%Y%m%dT%H%M%S")
     );
     let log_path = repo_root.join("logs").join(log_name);
@@ -710,6 +861,8 @@ async fn resolve_merge_conflicts(
         config.codex.idle_timeout_secs,
         &mut log_file,
         dash_tx.clone(),
+        cancel_rx,
+        yolo,
     )
     .await?;
 
@@ -743,8 +896,12 @@ async fn cleanup_worktrees_and_branches(
     Ok(())
 }
 
-async fn read_usage_snapshot(repo_root: &Path, config: &RalphdConfig) -> Result<UsageSnapshot> {
-    let server = CodexAppServer::spawn().await?;
+async fn read_usage_snapshot(
+    repo_root: &Path,
+    config: &RalphdConfig,
+    yolo: bool,
+) -> Result<UsageSnapshot> {
+    let server = CodexAppServer::spawn_with_options(CodexSpawnOptions { yolo }).await?;
     server
         .initialize(InitializeParams {
             client_info: ClientInfo {
@@ -833,6 +990,23 @@ fn collect_rate_limit_windows(
     }
 }
 
+fn is_cancelled(cancel_rx: &watch::Receiver<bool>) -> bool {
+    *cancel_rx.borrow()
+}
+
+fn assert_unique_short_names(plans: &[TaskPlan]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for plan in plans {
+        if !seen.insert(plan.short_name_slug.clone()) {
+            bail!(
+                "duplicate task short_name detected after normalization: `{}`; short_name must be unique per iteration",
+                plan.short_name_slug
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn pump_dashboard_until_idle(
     dashboard: &mut Dashboard,
     dash_rx: &mut UnboundedReceiver<DashboardEvent>,
@@ -905,42 +1079,37 @@ impl IfEmptyThen for String {
 }
 
 fn format_notification(notification: &ServerNotification) -> String {
-    match notification.method.as_str() {
-        "item/agentMessage/delta" => {
-            let delta = notification
-                .params
-                .get("delta")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            format!("agent: {}", truncate_line(delta, 180))
-        }
-        "turn/plan/updated" => {
-            let plan = notification
-                .params
-                .get("plan")
-                .map(|v| truncate_line(&v.to_string(), 180))
-                .unwrap_or_else(|| "<plan>".to_string());
-            format!("plan: {plan}")
-        }
-        "item/started" | "item/completed" => {
-            let item_type = notification
-                .params
-                .get("item")
-                .and_then(|item| item.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            format!("{} {}", notification.method, item_type)
-        }
-        "turn/completed" => {
-            let status = extract_turn_status(notification).unwrap_or_else(|| "unknown".to_string());
-            format!("turn/completed status={status}")
-        }
-        _ => format!(
-            "{} {}",
-            notification.method,
-            truncate_line(&notification.params.to_string(), 160)
-        ),
+    if notification.method.starts_with("codex/event/")
+        && let Some(line) = format_legacy_codex_event(&notification.params)
+    {
+        return line;
     }
+
+    match notification.method.as_str() {
+        "thread/started" => format_thread_started(&notification.params),
+        "thread/status/changed" => format_thread_status_changed(&notification.params),
+        "turn/started" => format_turn_started(&notification.params),
+        "turn/completed" => format_turn_completed(&notification.params),
+        "item/started" | "item/completed" => {
+            format_item_lifecycle(&notification.method, &notification.params)
+        }
+        "turn/plan/updated" => format_plan_update(&notification.params),
+        "thread/tokenUsage/updated" => format_token_usage_update(&notification.params),
+        "account/rateLimits/updated" => format_rate_limits_update(&notification.params),
+        _ => format_fallback_notification(&notification.method, &notification.params),
+    }
+}
+
+fn should_emit_notification_line(notification: &ServerNotification) -> bool {
+    !matches!(
+        notification.method.as_str(),
+        "item/agentMessage/delta"
+            | "thread/tokenUsage/updated"
+            | "account/rateLimits/updated"
+            | "codex/event/agent_message_delta"
+            | "codex/event/agent_message_content_delta"
+            | "codex/event/token_count"
+    )
 }
 
 fn extract_turn_status(notification: &ServerNotification) -> Option<String> {
@@ -950,6 +1119,375 @@ fn extract_turn_status(notification: &ServerNotification) -> Option<String> {
         .and_then(|turn| turn.get("status"))
         .and_then(|status| status.as_str())
         .map(ToString::to_string)
+}
+
+fn extract_task_metrics_delta(notification: &ServerNotification) -> TaskMetricsDelta {
+    let mut delta = TaskMetricsDelta::default();
+    match notification.method.as_str() {
+        "thread/tokenUsage/updated" => {
+            delta.total_tokens = notification
+                .params
+                .pointer("/tokenUsage/total/totalTokens")
+                .and_then(|v| v.as_u64());
+            delta.model_context_window = notification
+                .params
+                .pointer("/tokenUsage/modelContextWindow")
+                .and_then(|v| v.as_u64());
+        }
+        "account/rateLimits/updated" => {
+            delta.primary_ratio = notification
+                .params
+                .pointer("/rateLimits/primary/usedPercent")
+                .and_then(|v| v.as_f64());
+            delta.secondary_ratio = notification
+                .params
+                .pointer("/rateLimits/secondary/usedPercent")
+                .and_then(|v| v.as_f64());
+        }
+        _ if notification.method.starts_with("codex/event/") => {
+            let msg = notification.params.get("msg").unwrap_or(&Value::Null);
+            if msg.get("type").and_then(|v| v.as_str()) == Some("token_count") {
+                delta.total_tokens = msg
+                    .pointer("/info/total_token_usage/total_tokens")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        msg.pointer("/info/totalTokenUsage/totalTokens")
+                            .and_then(|v| v.as_u64())
+                    });
+                delta.model_context_window = msg
+                    .pointer("/info/model_context_window")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        msg.pointer("/info/modelContextWindow")
+                            .and_then(|v| v.as_u64())
+                    });
+                delta.primary_ratio = msg
+                    .pointer("/rate_limits/primary/used_percent")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| {
+                        msg.pointer("/rateLimits/primary/usedPercent")
+                            .and_then(|v| v.as_f64())
+                    });
+                delta.secondary_ratio = msg
+                    .pointer("/rate_limits/secondary/used_percent")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| {
+                        msg.pointer("/rateLimits/secondary/usedPercent")
+                            .and_then(|v| v.as_f64())
+                    });
+            }
+        }
+        _ => {}
+    }
+    delta
+}
+
+fn format_thread_started(params: &Value) -> String {
+    let thread = params.get("thread").unwrap_or(&Value::Null);
+    let id = thread
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let cwd = thread
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(|v| clean_text(v, 48))
+        .unwrap_or_else(|| "-".to_string());
+    format!("thread started {} cwd={cwd}", short_id(id))
+}
+
+fn format_thread_status_changed(params: &Value) -> String {
+    let status = params
+        .get("status")
+        .and_then(|s| s.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let thread_id = params
+        .get("threadId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    format!("thread {} status={status}", short_id(thread_id))
+}
+
+fn format_turn_started(params: &Value) -> String {
+    let turn = params.get("turn").unwrap_or(&Value::Null);
+    let turn_id = turn.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let status = turn
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("inProgress");
+    format!("turn started {} status={status}", short_id(turn_id))
+}
+
+fn format_turn_completed(params: &Value) -> String {
+    let turn = params.get("turn").unwrap_or(&Value::Null);
+    let turn_id = turn.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let status = turn
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let error = turn
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|v| v.as_str());
+
+    if let Some(message) = error {
+        format!(
+            "turn completed {} status={status} error={}",
+            short_id(turn_id),
+            clean_text(message, 140)
+        )
+    } else {
+        format!("turn completed {} status={status}", short_id(turn_id))
+    }
+}
+
+fn format_plan_update(params: &Value) -> String {
+    let plan = params
+        .get("plan")
+        .and_then(|v| v.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .take(3)
+                .map(|entry| {
+                    let step = entry.get("step").and_then(|v| v.as_str()).unwrap_or("step");
+                    let status = entry
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending");
+                    format!("{status}:{step}")
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .unwrap_or_else(|| "plan updated".to_string());
+    format!("plan: {}", clean_text(&plan, 180))
+}
+
+fn format_token_usage_update(params: &Value) -> String {
+    let thread_id = params
+        .get("threadId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let last_total = params
+        .get("tokenUsage")
+        .and_then(|u| u.get("last"))
+        .and_then(|u| u.get("totalTokens"))
+        .and_then(|v| v.as_u64());
+    let total = params
+        .get("tokenUsage")
+        .and_then(|u| u.get("total"))
+        .and_then(|u| u.get("totalTokens"))
+        .and_then(|v| v.as_u64());
+
+    match (last_total, total) {
+        (Some(last), Some(all)) => {
+            format!("tokens {} last={} total={}", short_id(thread_id), last, all)
+        }
+        _ => format!("tokens {} updated", short_id(thread_id)),
+    }
+}
+
+fn format_rate_limits_update(params: &Value) -> String {
+    let limits = params.get("rateLimits").unwrap_or(&Value::Null);
+    let limit_id = limits
+        .get("limitId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let primary = limits
+        .get("primary")
+        .and_then(|p| p.get("usedPercent"))
+        .and_then(|v| v.as_f64())
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| "-".to_string());
+    let secondary = limits
+        .get("secondary")
+        .and_then(|p| p.get("usedPercent"))
+        .and_then(|v| v.as_f64())
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| "-".to_string());
+    format!("rate-limit {limit_id} primary={primary} secondary={secondary}")
+}
+
+fn format_item_lifecycle(method: &str, params: &Value) -> String {
+    let marker = if method == "item/started" {
+        "item+"
+    } else {
+        "item="
+    };
+    let item = params.get("item").unwrap_or(&Value::Null);
+    let item_type = item
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    match item_type {
+        "userMessage" | "UserMessage" => {
+            let text = first_text_from_content(item).unwrap_or_else(|| "<message>".to_string());
+            format!("{marker} user {}", clean_text(&text, 140))
+        }
+        "agentMessage" | "AgentMessage" => {
+            let text_owned = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| first_text_from_content(item))
+                .unwrap_or_default();
+            format!("{marker} agent {}", clean_text(&text_owned, 140))
+        }
+        "reasoning" | "Reasoning" => format!("{marker} reasoning"),
+        "commandExecution" | "CommandExecution" => {
+            let cmd = item
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<command>");
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("running");
+            format!("{marker} cmd [{status}] {}", clean_text(cmd, 120))
+        }
+        "fileChange" | "FileChange" => {
+            let count = item
+                .get("changes")
+                .and_then(|v| v.as_array())
+                .map_or(0, std::vec::Vec::len);
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("running");
+            format!("{marker} fileChange [{status}] {count} file(s)")
+        }
+        "mcpToolCall" | "McpToolCall" => {
+            let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("running");
+            format!("{marker} mcp [{status}] {tool}")
+        }
+        other => format!("{marker} {other}"),
+    }
+}
+
+fn format_legacy_codex_event(params: &Value) -> Option<String> {
+    let msg = params.get("msg")?;
+    let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("event");
+    let line = match msg_type {
+        "task_started" => {
+            let turn_id = msg
+                .get("turn_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            format!("task started turn={}", short_id(turn_id))
+        }
+        "task_complete" => {
+            let text = msg
+                .get("last_agent_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            format!("task complete {}", clean_text(text, 120))
+        }
+        "user_message" => {
+            let text = msg.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            format!("user: {}", clean_text(text, 140))
+        }
+        "agent_message_delta" => {
+            let text = msg.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+            format!("agent: {}", clean_text(text, 140))
+        }
+        "agent_message" => {
+            let text = msg.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            format!("agent final: {}", clean_text(text, 140))
+        }
+        "agent_reasoning" => {
+            let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            format!("reasoning: {}", clean_text(text, 140))
+        }
+        "mcp_startup_update" => {
+            let server = msg.get("server").and_then(|v| v.as_str()).unwrap_or("mcp");
+            let state = msg
+                .get("status")
+                .and_then(|s| s.get("state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            format!("mcp {server} {state}")
+        }
+        "mcp_startup_complete" => {
+            let ready = msg
+                .get("ready")
+                .and_then(|v| v.as_array())
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let failed = msg
+                .get("failed")
+                .and_then(|v| v.as_array())
+                .map(|v| v.len())
+                .unwrap_or(0);
+            format!("mcp startup ready={ready} failed={failed}")
+        }
+        "item_started" | "item_completed" => {
+            let item = msg.get("item").unwrap_or(&Value::Null);
+            format_item_lifecycle("item/started", &serde_json::json!({ "item": item }))
+        }
+        "token_count" => {
+            let rate = msg.get("rate_limits").unwrap_or(&Value::Null);
+            let limit_id = rate
+                .get("limit_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let primary = rate
+                .get("primary")
+                .and_then(|p| p.get("used_percent"))
+                .and_then(|v| v.as_f64())
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            format!("token-count {limit_id} primary={primary}")
+        }
+        other => format!("event {other}"),
+    };
+    Some(line)
+}
+
+fn format_fallback_notification(method: &str, params: &Value) -> String {
+    let thread = params
+        .get("threadId")
+        .or_else(|| params.get("conversationId"))
+        .and_then(|v| v.as_str())
+        .map(short_id)
+        .unwrap_or_else(|| "-".to_string());
+    let turn = params
+        .get("turnId")
+        .or_else(|| params.get("id"))
+        .and_then(|v| v.as_str())
+        .map(short_id)
+        .unwrap_or_else(|| "-".to_string());
+    format!("{method} (thread={thread}, turn={turn})")
+}
+
+fn first_text_from_content(item: &Value) -> Option<String> {
+    item.get("content")
+        .and_then(|v| v.as_array())
+        .and_then(|parts| {
+            parts.iter().find_map(|part| {
+                part.get("text")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+            })
+        })
+}
+
+fn clean_text(value: &str, max: usize) -> String {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_line(&normalized, max)
+}
+
+fn short_id(value: &str) -> String {
+    if value.len() <= 12 {
+        value.to_string()
+    } else {
+        format!("{}…", &value[..12])
+    }
 }
 
 fn truncate_line(value: &str, max: usize) -> String {
@@ -987,11 +1525,69 @@ fn default_prompt_template() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::slugify;
+    use super::{format_notification, should_emit_notification_line, slugify};
+    use crate::codex::protocol::ServerNotification;
+    use serde_json::json;
 
     #[test]
     fn slugify_short_name() {
         assert_eq!(slugify("Add API + tests"), "add_api_tests");
         assert_eq!(slugify("  "), "task");
+    }
+
+    #[test]
+    fn formats_turn_completed_human_readable() {
+        let notification = ServerNotification {
+            method: "turn/completed".to_string(),
+            params: json!({
+                "turn": {
+                    "id": "turn_1234567890abcdef",
+                    "status": "completed",
+                }
+            }),
+        };
+        assert_eq!(
+            format_notification(&notification),
+            "turn completed turn_1234567… status=completed"
+        );
+    }
+
+    #[test]
+    fn formats_legacy_agent_delta_human_readable() {
+        let notification = ServerNotification {
+            method: "codex/event/agent_message_delta".to_string(),
+            params: json!({
+                "msg": {
+                    "type": "agent_message_delta",
+                    "delta": "hello from model"
+                }
+            }),
+        };
+        assert_eq!(
+            format_notification(&notification),
+            "agent: hello from model"
+        );
+    }
+
+    #[test]
+    fn suppresses_delta_and_usage_lines_from_pane() {
+        let delta = ServerNotification {
+            method: "item/agentMessage/delta".to_string(),
+            params: json!({ "delta": "partial" }),
+        };
+        let usage = ServerNotification {
+            method: "thread/tokenUsage/updated".to_string(),
+            params: json!({}),
+        };
+        let completed = ServerNotification {
+            method: "turn/completed".to_string(),
+            params: json!({
+                "turn": { "id": "turn_1", "status": "completed" }
+            }),
+        };
+
+        assert!(!should_emit_notification_line(&delta));
+        assert!(!should_emit_notification_line(&usage));
+        assert!(should_emit_notification_line(&completed));
     }
 }
