@@ -17,6 +17,8 @@ use ratatui::{Frame, Terminal};
 
 const MAX_TASK_LOG_LINES: usize = 200;
 const MAX_GLOBAL_LOG_LINES: usize = 40;
+const SCROLL_STEP: u16 = 2;
+const SCROLL_PAGE_STEP: u16 = 12;
 
 #[derive(Debug, Clone, Default)]
 pub struct UsageWindowSnapshot {
@@ -27,19 +29,28 @@ pub struct UsageWindowSnapshot {
 
 #[derive(Debug, Clone, Default)]
 pub struct TaskMetricsDelta {
-    pub total_tokens: Option<u64>,
-    pub model_context_window: Option<u64>,
+    pub context_ratio: Option<f64>,
     pub primary_ratio: Option<f64>,
     pub secondary_ratio: Option<f64>,
 }
 
 impl TaskMetricsDelta {
     pub fn is_empty(&self) -> bool {
-        self.total_tokens.is_none()
-            && self.model_context_window.is_none()
+        self.context_ratio.is_none()
             && self.primary_ratio.is_none()
             && self.secondary_ratio.is_none()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskLineKind {
+    User,
+    Reasoning,
+    Agent,
+    Command,
+    FileChanges,
+    #[default]
+    System,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +68,7 @@ pub enum DashboardEvent {
     TaskLine {
         task_key: String,
         line: String,
+        kind: TaskLineKind,
     },
     TaskStatus {
         task_key: String,
@@ -121,13 +133,16 @@ impl Dashboard {
                     title,
                     status: "pending".to_string(),
                     lines: VecDeque::new(),
-                    total_tokens: None,
-                    model_context_window: None,
+                    context_ratio: None,
                     primary_ratio: None,
                     secondary_ratio: None,
                 });
             }
-            DashboardEvent::TaskLine { task_key, line } => {
+            DashboardEvent::TaskLine {
+                task_key,
+                line,
+                kind,
+            } => {
                 let pane = self
                     .state
                     .tasks
@@ -136,12 +151,11 @@ impl Dashboard {
                         title: task_key.clone(),
                         status: "pending".to_string(),
                         lines: VecDeque::new(),
-                        total_tokens: None,
-                        model_context_window: None,
+                        context_ratio: None,
                         primary_ratio: None,
                         secondary_ratio: None,
                     });
-                pane.lines.push_back(line);
+                pane.lines.push_back(TaskLogLine { text: line, kind });
                 while pane.lines.len() > MAX_TASK_LOG_LINES {
                     pane.lines.pop_front();
                 }
@@ -155,8 +169,7 @@ impl Dashboard {
                         title: task_key.clone(),
                         status: status.clone(),
                         lines: VecDeque::new(),
-                        total_tokens: None,
-                        model_context_window: None,
+                        context_ratio: None,
                         primary_ratio: None,
                         secondary_ratio: None,
                     });
@@ -171,16 +184,12 @@ impl Dashboard {
                         title: task_key,
                         status: "pending".to_string(),
                         lines: VecDeque::new(),
-                        total_tokens: None,
-                        model_context_window: None,
+                        context_ratio: None,
                         primary_ratio: None,
                         secondary_ratio: None,
                     });
-                if let Some(value) = delta.total_tokens {
-                    pane.total_tokens = Some(value);
-                }
-                if let Some(value) = delta.model_context_window {
-                    pane.model_context_window = Some(value);
+                if let Some(value) = delta.context_ratio {
+                    pane.context_ratio = Some(value);
                 }
                 if let Some(value) = delta.primary_ratio {
                     pane.primary_ratio = Some(value);
@@ -211,15 +220,32 @@ impl Dashboard {
         Ok(())
     }
 
-    pub fn poll_quit_requested(&self) -> Result<bool> {
+    pub fn poll_quit_requested(&mut self) -> Result<bool> {
         if !self.enabled {
             return Ok(false);
         }
         if event::poll(Duration::from_millis(0))?
             && let Event::Key(key) = event::read()?
-            && key.code == KeyCode::Char('q')
         {
-            return Ok(true);
+            match key.code {
+                KeyCode::Char('q') => return Ok(true),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.state.task_scroll = self.state.task_scroll.saturating_sub(SCROLL_STEP);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.state.task_scroll = self.state.task_scroll.saturating_add(SCROLL_STEP);
+                }
+                KeyCode::PageUp => {
+                    self.state.task_scroll =
+                        self.state.task_scroll.saturating_sub(SCROLL_PAGE_STEP);
+                }
+                KeyCode::PageDown => {
+                    self.state.task_scroll =
+                        self.state.task_scroll.saturating_add(SCROLL_PAGE_STEP);
+                }
+                KeyCode::Home => self.state.task_scroll = 0,
+                _ => {}
+            }
         }
         Ok(false)
     }
@@ -254,24 +280,30 @@ struct DashboardState {
     usage_windows: Vec<UsageWindowSnapshot>,
     tasks: BTreeMap<String, TaskPane>,
     global_lines: VecDeque<String>,
+    task_scroll: u16,
 }
 
 #[derive(Debug)]
 struct TaskPane {
     title: String,
     status: String,
-    lines: VecDeque<String>,
-    total_tokens: Option<u64>,
-    model_context_window: Option<u64>,
+    lines: VecDeque<TaskLogLine>,
+    context_ratio: Option<f64>,
     primary_ratio: Option<f64>,
     secondary_ratio: Option<f64>,
+}
+
+#[derive(Debug)]
+struct TaskLogLine {
+    text: String,
+    kind: TaskLineKind,
 }
 
 fn draw_dashboard(frame: &mut Frame<'_>, state: &DashboardState) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(6),
             Constraint::Min(6),
             Constraint::Length(8),
         ])
@@ -303,6 +335,10 @@ fn draw_dashboard(frame: &mut Frame<'_>, state: &DashboardState) {
             }
         )),
         Line::from(usage_text),
+        Line::from(format!(
+            "Task log scroll: {} (j/k, PgUp/PgDn)",
+            state.task_scroll
+        )),
     ])
     .block(
         Block::default()
@@ -367,7 +403,16 @@ fn draw_task_grid(frame: &mut Frame<'_>, area: Rect, state: &DashboardState) {
                 pane.status,
                 format_panel_metrics(pane)
             );
-            let body = pane.lines.iter().cloned().collect::<Vec<_>>().join("\n");
+            let body = pane
+                .lines
+                .iter()
+                .map(|entry| {
+                    Line::styled(
+                        entry.text.clone(),
+                        Style::default().fg(color_for_task_line(entry.kind)),
+                    )
+                })
+                .collect::<Vec<_>>();
             let widget = Paragraph::new(body)
                 .block(
                     Block::default()
@@ -379,6 +424,7 @@ fn draw_task_grid(frame: &mut Frame<'_>, area: Rect, state: &DashboardState) {
                                 .add_modifier(Modifier::BOLD),
                         ),
                 )
+                .scroll((state.task_scroll, 0))
                 .wrap(Wrap { trim: false });
             frame.render_widget(widget, pane_area);
             let _ = task_key;
@@ -387,14 +433,10 @@ fn draw_task_grid(frame: &mut Frame<'_>, area: Rect, state: &DashboardState) {
 }
 
 fn format_panel_metrics(pane: &TaskPane) -> String {
-    let token = match (pane.total_tokens, pane.model_context_window) {
-        (Some(total), Some(context)) if context > 0 => {
-            let ratio = (total as f64 / context as f64) * 100.0;
-            format!("({total}/{context}, {ratio:.1}%)")
-        }
-        (Some(total), Some(context)) => format!("({total}/{context}, -)"),
-        _ => "(-/-, -)".to_string(),
-    };
+    let context = pane
+        .context_ratio
+        .map(|v| format!("{:.1}%", v * 100.0))
+        .unwrap_or_else(|| "-".to_string());
 
     let primary = pane
         .primary_ratio
@@ -405,7 +447,7 @@ fn format_panel_metrics(pane: &TaskPane) -> String {
         .map(|v| format!("{v:.1}%"))
         .unwrap_or_else(|| "-".to_string());
 
-    format!("tok{token} rl({primary}, {secondary})")
+    format!("ctx({context}) rl({primary}, {secondary})")
 }
 
 fn color_for_status(status: &str) -> Color {
@@ -415,5 +457,16 @@ fn color_for_status(status: &str) -> Color {
         "failed" => Color::Red,
         "retrying" => Color::LightYellow,
         _ => Color::White,
+    }
+}
+
+fn color_for_task_line(kind: TaskLineKind) -> Color {
+    match kind {
+        TaskLineKind::User => Color::LightBlue,
+        TaskLineKind::Reasoning => Color::Yellow,
+        TaskLineKind::Agent => Color::Green,
+        TaskLineKind::Command => Color::Cyan,
+        TaskLineKind::FileChanges => Color::Magenta,
+        TaskLineKind::System => Color::Gray,
     }
 }

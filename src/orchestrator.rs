@@ -18,7 +18,9 @@ use crate::codex::protocol::{
     JsonRpcServerRequest, RateLimitWindow, ServerNotification, ThreadStartParams, TurnStartParams,
 };
 use crate::config::RalphdConfig;
-use crate::dashboard::{Dashboard, DashboardEvent, TaskMetricsDelta, UsageWindowSnapshot};
+use crate::dashboard::{
+    Dashboard, DashboardEvent, TaskLineKind, TaskMetricsDelta, UsageWindowSnapshot,
+};
 use crate::git::{self, MergeOutcome};
 use crate::prd::{PrdDocument, Task};
 
@@ -480,6 +482,7 @@ async fn run_single_task(
         let _ = dash_tx.send(DashboardEvent::TaskLine {
             task_key: plan.task_key.clone(),
             line: format!("Attempt {attempt}/{max_attempts}"),
+            kind: TaskLineKind::System,
         });
 
         let run = run_codex_turn(
@@ -515,12 +518,14 @@ async fn run_single_task(
                 let _ = dash_tx.send(DashboardEvent::TaskLine {
                     task_key: plan.task_key.clone(),
                     line: format!("Turn ended with status `{turn_status}`"),
+                    kind: TaskLineKind::System,
                 });
             }
             Err(error) => {
                 let _ = dash_tx.send(DashboardEvent::TaskLine {
                     task_key: plan.task_key.clone(),
                     line: format!("Attempt {attempt} failed: {error:#}"),
+                    kind: TaskLineKind::System,
                 });
             }
         }
@@ -575,6 +580,7 @@ async fn run_codex_turn(
         let _ = dash_tx.send(DashboardEvent::TaskLine {
             task_key: task_key.to_string(),
             line: format!("user-agent: {user_agent}"),
+            kind: TaskLineKind::System,
         });
     }
 
@@ -606,6 +612,7 @@ async fn run_codex_turn(
     let _ = dash_tx.send(DashboardEvent::TaskLine {
         task_key: task_key.to_string(),
         line: format!("thread={} turn={}", thread.thread.id, turn.turn.id),
+        kind: TaskLineKind::System,
     });
 
     log_json_line(
@@ -648,11 +655,11 @@ async fn run_codex_turn(
                     });
                 }
 
-                if should_emit_notification_line(&notification) {
-                    let text = format_notification(&notification);
+                if let Some(monitored_line) = format_monitored_notification(&notification) {
                     let _ = dash_tx.send(DashboardEvent::TaskLine {
                         task_key: task_key.to_string(),
-                        line: text,
+                        line: monitored_line.text,
+                        kind: monitored_line.kind,
                     });
                 }
 
@@ -671,6 +678,7 @@ async fn run_codex_turn(
                     let _ = dash_tx.send(DashboardEvent::TaskLine {
                         task_key: task_key.to_string(),
                         line: "Interrupted by Ctrl-C.".to_string(),
+                        kind: TaskLineKind::System,
                     });
                     break "interrupted".to_string();
                 }
@@ -680,6 +688,7 @@ async fn run_codex_turn(
                     let _ = dash_tx.send(DashboardEvent::TaskLine {
                         task_key: task_key.to_string(),
                         line: format!("No events for {}s; restarting attempt", idle_timeout_secs),
+                        kind: TaskLineKind::System,
                     });
                     break "idle_timeout".to_string();
                 }
@@ -710,6 +719,7 @@ async fn handle_server_request(
     let _ = dash_tx.send(DashboardEvent::TaskLine {
         task_key: task_key.to_string(),
         line: format!("handled server request `{}`", request.method),
+        kind: TaskLineKind::System,
     });
     log_json_line(
         log_file,
@@ -1078,38 +1088,19 @@ impl IfEmptyThen for String {
     }
 }
 
-fn format_notification(notification: &ServerNotification) -> String {
-    if notification.method.starts_with("codex/event/")
-        && let Some(line) = format_legacy_codex_event(&notification.params)
-    {
-        return line;
-    }
-
-    match notification.method.as_str() {
-        "thread/started" => format_thread_started(&notification.params),
-        "thread/status/changed" => format_thread_status_changed(&notification.params),
-        "turn/started" => format_turn_started(&notification.params),
-        "turn/completed" => format_turn_completed(&notification.params),
-        "item/started" | "item/completed" => {
-            format_item_lifecycle(&notification.method, &notification.params)
-        }
-        "turn/plan/updated" => format_plan_update(&notification.params),
-        "thread/tokenUsage/updated" => format_token_usage_update(&notification.params),
-        "account/rateLimits/updated" => format_rate_limits_update(&notification.params),
-        _ => format_fallback_notification(&notification.method, &notification.params),
-    }
+#[derive(Debug, Clone)]
+struct MonitoredTaskLine {
+    text: String,
+    kind: TaskLineKind,
 }
 
-fn should_emit_notification_line(notification: &ServerNotification) -> bool {
-    !matches!(
-        notification.method.as_str(),
-        "item/agentMessage/delta"
-            | "thread/tokenUsage/updated"
-            | "account/rateLimits/updated"
-            | "codex/event/agent_message_delta"
-            | "codex/event/agent_message_content_delta"
-            | "codex/event/token_count"
-    )
+fn format_monitored_notification(notification: &ServerNotification) -> Option<MonitoredTaskLine> {
+    match notification.method.as_str() {
+        "item/started" | "item/completed" => {
+            format_monitored_item_line(&notification.method, &notification.params)
+        }
+        _ => None,
+    }
 }
 
 fn extract_turn_status(notification: &ServerNotification) -> Option<String> {
@@ -1122,347 +1113,144 @@ fn extract_turn_status(notification: &ServerNotification) -> Option<String> {
 }
 
 fn extract_task_metrics_delta(notification: &ServerNotification) -> TaskMetricsDelta {
-    let mut delta = TaskMetricsDelta::default();
-    match notification.method.as_str() {
-        "thread/tokenUsage/updated" => {
-            delta.total_tokens = notification
-                .params
-                .pointer("/tokenUsage/total/totalTokens")
-                .and_then(|v| v.as_u64());
-            delta.model_context_window = notification
-                .params
-                .pointer("/tokenUsage/modelContextWindow")
-                .and_then(|v| v.as_u64());
-        }
-        "account/rateLimits/updated" => {
-            delta.primary_ratio = notification
-                .params
-                .pointer("/rateLimits/primary/usedPercent")
-                .and_then(|v| v.as_f64());
-            delta.secondary_ratio = notification
-                .params
-                .pointer("/rateLimits/secondary/usedPercent")
-                .and_then(|v| v.as_f64());
-        }
-        _ if notification.method.starts_with("codex/event/") => {
-            let msg = notification.params.get("msg").unwrap_or(&Value::Null);
-            if msg.get("type").and_then(|v| v.as_str()) == Some("token_count") {
-                delta.total_tokens = msg
-                    .pointer("/info/total_token_usage/total_tokens")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| {
-                        msg.pointer("/info/totalTokenUsage/totalTokens")
-                            .and_then(|v| v.as_u64())
-                    });
-                delta.model_context_window = msg
-                    .pointer("/info/model_context_window")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| {
-                        msg.pointer("/info/modelContextWindow")
-                            .and_then(|v| v.as_u64())
-                    });
-                delta.primary_ratio = msg
-                    .pointer("/rate_limits/primary/used_percent")
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| {
-                        msg.pointer("/rateLimits/primary/usedPercent")
-                            .and_then(|v| v.as_f64())
-                    });
-                delta.secondary_ratio = msg
-                    .pointer("/rate_limits/secondary/used_percent")
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| {
-                        msg.pointer("/rateLimits/secondary/usedPercent")
-                            .and_then(|v| v.as_f64())
-                    });
-            }
-        }
-        _ => {}
+    if notification.method != "codex/event/token_count" {
+        return TaskMetricsDelta::default();
     }
-    delta
-}
+    let msg = notification
+        .params
+        .get("msg")
+        .unwrap_or(&notification.params);
 
-fn format_thread_started(params: &Value) -> String {
-    let thread = params.get("thread").unwrap_or(&Value::Null);
-    let id = thread
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let cwd = thread
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(|v| clean_text(v, 48))
-        .unwrap_or_else(|| "-".to_string());
-    format!("thread started {} cwd={cwd}", short_id(id))
-}
+    let cached = value_at_f64(
+        msg,
+        &[
+            "/last_token_usage/cached_input_tokens",
+            "/lastTokenUsage/cachedInputTokens",
+            "/info/last_token_usage/cached_input_tokens",
+            "/info/lastTokenUsage/cachedInputTokens",
+        ],
+    );
+    let input = value_at_f64(
+        msg,
+        &[
+            "/last_token_usage/input_tokens",
+            "/lastTokenUsage/inputTokens",
+            "/info/last_token_usage/input_tokens",
+            "/info/lastTokenUsage/inputTokens",
+        ],
+    );
+    let model_context_window = value_at_f64(
+        msg,
+        &[
+            "/model_context_window",
+            "/modelContextWindow",
+            "/info/model_context_window",
+            "/info/modelContextWindow",
+        ],
+    );
 
-fn format_thread_status_changed(params: &Value) -> String {
-    let status = params
-        .get("status")
-        .and_then(|s| s.get("type"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let thread_id = params
-        .get("threadId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    format!("thread {} status={status}", short_id(thread_id))
-}
-
-fn format_turn_started(params: &Value) -> String {
-    let turn = params.get("turn").unwrap_or(&Value::Null);
-    let turn_id = turn.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
-    let status = turn
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("inProgress");
-    format!("turn started {} status={status}", short_id(turn_id))
-}
-
-fn format_turn_completed(params: &Value) -> String {
-    let turn = params.get("turn").unwrap_or(&Value::Null);
-    let turn_id = turn.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
-    let status = turn
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let error = turn
-        .get("error")
-        .and_then(|e| e.get("message"))
-        .and_then(|v| v.as_str());
-
-    if let Some(message) = error {
-        format!(
-            "turn completed {} status={status} error={}",
-            short_id(turn_id),
-            clean_text(message, 140)
-        )
-    } else {
-        format!("turn completed {} status={status}", short_id(turn_id))
-    }
-}
-
-fn format_plan_update(params: &Value) -> String {
-    let plan = params
-        .get("plan")
-        .and_then(|v| v.as_array())
-        .map(|entries| {
-            entries
-                .iter()
-                .take(3)
-                .map(|entry| {
-                    let step = entry.get("step").and_then(|v| v.as_str()).unwrap_or("step");
-                    let status = entry
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("pending");
-                    format!("{status}:{step}")
-                })
-                .collect::<Vec<_>>()
-                .join(" | ")
-        })
-        .unwrap_or_else(|| "plan updated".to_string());
-    format!("plan: {}", clean_text(&plan, 180))
-}
-
-fn format_token_usage_update(params: &Value) -> String {
-    let thread_id = params
-        .get("threadId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let last_total = params
-        .get("tokenUsage")
-        .and_then(|u| u.get("last"))
-        .and_then(|u| u.get("totalTokens"))
-        .and_then(|v| v.as_u64());
-    let total = params
-        .get("tokenUsage")
-        .and_then(|u| u.get("total"))
-        .and_then(|u| u.get("totalTokens"))
-        .and_then(|v| v.as_u64());
-
-    match (last_total, total) {
-        (Some(last), Some(all)) => {
-            format!("tokens {} last={} total={}", short_id(thread_id), last, all)
+    let context_ratio = match (cached, input, model_context_window) {
+        (Some(cached_input_tokens), Some(input_tokens), Some(model_context_window))
+            if model_context_window > 0.0 =>
+        {
+            Some((cached_input_tokens + input_tokens) / model_context_window)
         }
-        _ => format!("tokens {} updated", short_id(thread_id)),
-    }
-}
-
-fn format_rate_limits_update(params: &Value) -> String {
-    let limits = params.get("rateLimits").unwrap_or(&Value::Null);
-    let limit_id = limits
-        .get("limitId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let primary = limits
-        .get("primary")
-        .and_then(|p| p.get("usedPercent"))
-        .and_then(|v| v.as_f64())
-        .map(|v| format!("{v:.1}%"))
-        .unwrap_or_else(|| "-".to_string());
-    let secondary = limits
-        .get("secondary")
-        .and_then(|p| p.get("usedPercent"))
-        .and_then(|v| v.as_f64())
-        .map(|v| format!("{v:.1}%"))
-        .unwrap_or_else(|| "-".to_string());
-    format!("rate-limit {limit_id} primary={primary} secondary={secondary}")
-}
-
-fn format_item_lifecycle(method: &str, params: &Value) -> String {
-    let marker = if method == "item/started" {
-        "item+"
-    } else {
-        "item="
+        _ => None,
     };
+
+    let primary_ratio = value_at_f64(
+        msg,
+        &[
+            "/rate_limits/primary/used_precent",
+            "/rate_limits/primary/used_percent",
+            "/rate_limits/primary/usedPercent",
+            "/rateLimits/primary/used_precent",
+            "/rateLimits/primary/used_percent",
+            "/rateLimits/primary/usedPercent",
+        ],
+    );
+    let secondary_ratio = value_at_f64(
+        msg,
+        &[
+            "/rate_limits/secondary/used_precent",
+            "/rate_limits/secondary/used_percent",
+            "/rate_limits/secondary/usedPercent",
+            "/rateLimits/secondary/used_precent",
+            "/rateLimits/secondary/used_percent",
+            "/rateLimits/secondary/usedPercent",
+        ],
+    );
+
+    TaskMetricsDelta {
+        context_ratio,
+        primary_ratio,
+        secondary_ratio,
+    }
+}
+
+fn format_monitored_item_line(method: &str, params: &Value) -> Option<MonitoredTaskLine> {
     let item = params.get("item").unwrap_or(&Value::Null);
-    let item_type = item
+    let item_type_key = item
         .get("type")
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    match item_type {
-        "userMessage" | "UserMessage" => {
-            let text = first_text_from_content(item).unwrap_or_else(|| "<message>".to_string());
-            format!("{marker} user {}", clean_text(&text, 140))
-        }
-        "agentMessage" | "AgentMessage" => {
-            let text_owned = item
-                .get("text")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string)
-                .or_else(|| first_text_from_content(item))
-                .unwrap_or_default();
-            format!("{marker} agent {}", clean_text(&text_owned, 140))
-        }
-        "reasoning" | "Reasoning" => format!("{marker} reasoning"),
-        "commandExecution" | "CommandExecution" => {
-            let cmd = item
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("<command>");
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("running");
-            format!("{marker} cmd [{status}] {}", clean_text(cmd, 120))
-        }
-        "fileChange" | "FileChange" => {
-            let count = item
-                .get("changes")
-                .and_then(|v| v.as_array())
-                .map_or(0, std::vec::Vec::len);
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("running");
-            format!("{marker} fileChange [{status}] {count} file(s)")
-        }
-        "mcpToolCall" | "McpToolCall" => {
-            let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("running");
-            format!("{marker} mcp [{status}] {tool}")
-        }
-        other => format!("{marker} {other}"),
-    }
-}
+        .map(normalize_item_type)
+        .unwrap_or_else(|| "unknown".to_string());
 
-fn format_legacy_codex_event(params: &Value) -> Option<String> {
-    let msg = params.get("msg")?;
-    let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("event");
-    let line = match msg_type {
-        "task_started" => {
-            let turn_id = msg
-                .get("turn_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            format!("task started turn={}", short_id(turn_id))
+    let line_and_kind = match (method, item_type_key.as_str()) {
+        ("item/completed", "usermessage") => {
+            let message = extract_message_text(item).unwrap_or_else(|| "<message>".to_string());
+            (
+                format!("[user]: {}", clean_text(&message, 220)),
+                TaskLineKind::User,
+            )
         }
-        "task_complete" => {
-            let text = msg
-                .get("last_agent_message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            format!("task complete {}", clean_text(text, 120))
+        ("item/started", "reasoning") => (
+            "[reasoning] [in_progress]".to_string(),
+            TaskLineKind::Reasoning,
+        ),
+        ("item/completed", "reasoning") => {
+            let summary = extract_reasoning_summary(item)
+                .unwrap_or_else(|| "<summary unavailable>".to_string());
+            (
+                format!("[reasoning] [completed]: {}", clean_text(&summary, 220)),
+                TaskLineKind::Reasoning,
+            )
         }
-        "user_message" => {
-            let text = msg.get("message").and_then(|v| v.as_str()).unwrap_or("");
-            format!("user: {}", clean_text(text, 140))
+        ("item/completed", "agentmessage") => {
+            let message = extract_message_text(item).unwrap_or_else(|| "<message>".to_string());
+            (
+                format!("[agent]: {}", clean_text(&message, 220)),
+                TaskLineKind::Agent,
+            )
         }
-        "agent_message_delta" => {
-            let text = msg.get("delta").and_then(|v| v.as_str()).unwrap_or("");
-            format!("agent: {}", clean_text(text, 140))
+        ("item/started", "commandexecution") => {
+            let command = extract_command_text(item).unwrap_or_else(|| "<command>".to_string());
+            (
+                format!("[command] [executing]: {}", clean_text(&command, 220)),
+                TaskLineKind::Command,
+            )
         }
-        "agent_message" => {
-            let text = msg.get("message").and_then(|v| v.as_str()).unwrap_or("");
-            format!("agent final: {}", clean_text(text, 140))
+        ("item/completed", "commandexecution") => {
+            let command = extract_command_text(item).unwrap_or_else(|| "<command>".to_string());
+            (
+                format!("[command] [completed]: {}", clean_text(&command, 220)),
+                TaskLineKind::Command,
+            )
         }
-        "agent_reasoning" => {
-            let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            format!("reasoning: {}", clean_text(text, 140))
+        ("item/completed", "filechanges") | ("item/completed", "filechange") => {
+            let paths = extract_changed_paths(item).unwrap_or_else(|| "<none>".to_string());
+            (
+                format!("[file-changes]: {}", clean_text(&paths, 220)),
+                TaskLineKind::FileChanges,
+            )
         }
-        "mcp_startup_update" => {
-            let server = msg.get("server").and_then(|v| v.as_str()).unwrap_or("mcp");
-            let state = msg
-                .get("status")
-                .and_then(|s| s.get("state"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            format!("mcp {server} {state}")
-        }
-        "mcp_startup_complete" => {
-            let ready = msg
-                .get("ready")
-                .and_then(|v| v.as_array())
-                .map(|v| v.len())
-                .unwrap_or(0);
-            let failed = msg
-                .get("failed")
-                .and_then(|v| v.as_array())
-                .map(|v| v.len())
-                .unwrap_or(0);
-            format!("mcp startup ready={ready} failed={failed}")
-        }
-        "item_started" | "item_completed" => {
-            let item = msg.get("item").unwrap_or(&Value::Null);
-            format_item_lifecycle("item/started", &serde_json::json!({ "item": item }))
-        }
-        "token_count" => {
-            let rate = msg.get("rate_limits").unwrap_or(&Value::Null);
-            let limit_id = rate
-                .get("limit_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let primary = rate
-                .get("primary")
-                .and_then(|p| p.get("used_percent"))
-                .and_then(|v| v.as_f64())
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| "-".to_string());
-            format!("token-count {limit_id} primary={primary}")
-        }
-        other => format!("event {other}"),
+        _ => return None,
     };
-    Some(line)
-}
 
-fn format_fallback_notification(method: &str, params: &Value) -> String {
-    let thread = params
-        .get("threadId")
-        .or_else(|| params.get("conversationId"))
-        .and_then(|v| v.as_str())
-        .map(short_id)
-        .unwrap_or_else(|| "-".to_string());
-    let turn = params
-        .get("turnId")
-        .or_else(|| params.get("id"))
-        .and_then(|v| v.as_str())
-        .map(short_id)
-        .unwrap_or_else(|| "-".to_string());
-    format!("{method} (thread={thread}, turn={turn})")
+    Some(MonitoredTaskLine {
+        text: with_datetime_prefix(&line_and_kind.0),
+        kind: line_and_kind.1,
+    })
 }
 
 fn first_text_from_content(item: &Value) -> Option<String> {
@@ -1477,17 +1265,110 @@ fn first_text_from_content(item: &Value) -> Option<String> {
         })
 }
 
+fn extract_message_text(item: &Value) -> Option<String> {
+    item.get("message")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .or_else(|| {
+            item.get("text")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+        })
+        .or_else(|| first_text_from_content(item))
+}
+
+fn extract_reasoning_summary(item: &Value) -> Option<String> {
+    item.get("summary")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .or_else(|| {
+            item.get("text")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+        })
+        .or_else(|| first_text_from_content(item))
+}
+
+fn extract_command_text(item: &Value) -> Option<String> {
+    let action_commands = item
+        .get("commandActions")
+        .and_then(|v| v.as_array())
+        .map(|actions| {
+            actions
+                .iter()
+                .filter_map(|action| action.get("command"))
+                .filter_map(command_value_to_text)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    if !action_commands.is_empty() {
+        return Some(action_commands.join(" | "));
+    }
+
+    item.get("command").and_then(command_value_to_text)
+}
+
+fn command_value_to_text(command: &Value) -> Option<String> {
+    if let Some(text) = command.as_str() {
+        return Some(text.to_string());
+    }
+    command.as_array().map(|parts| {
+        parts
+            .iter()
+            .filter_map(|part| part.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+fn extract_changed_paths(item: &Value) -> Option<String> {
+    let paths = item
+        .get("changes")
+        .and_then(|v| v.as_array())
+        .map(|changes| {
+            changes
+                .iter()
+                .filter_map(|change| change.get("path").and_then(|v| v.as_str()))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths.join(", "))
+    }
+}
+
+fn value_at_f64(value: &Value, pointers: &[&str]) -> Option<f64> {
+    pointers
+        .iter()
+        .find_map(|pointer| value.pointer(pointer).and_then(as_f64))
+}
+
+fn as_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_u64().map(|v| v as f64))
+        .or_else(|| value.as_i64().map(|v| v as f64))
+}
+
+fn normalize_item_type(item_type: &str) -> String {
+    item_type
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn with_datetime_prefix(line: &str) -> String {
+    format!("[{}] {}", Utc::now().format("%Y-%m-%d %H:%M:%S"), line)
+}
+
 fn clean_text(value: &str, max: usize) -> String {
     let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_line(&normalized, max)
-}
-
-fn short_id(value: &str) -> String {
-    if value.len() <= 12 {
-        value.to_string()
-    } else {
-        format!("{}…", &value[..12])
-    }
 }
 
 fn truncate_line(value: &str, max: usize) -> String {
@@ -1525,8 +1406,9 @@ fn default_prompt_template() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_notification, should_emit_notification_line, slugify};
+    use super::{extract_task_metrics_delta, format_monitored_notification, slugify};
     use crate::codex::protocol::ServerNotification;
+    use crate::dashboard::TaskLineKind;
     use serde_json::json;
 
     #[test]
@@ -1536,58 +1418,53 @@ mod tests {
     }
 
     #[test]
-    fn formats_turn_completed_human_readable() {
+    fn formats_monitored_user_message_line() {
         let notification = ServerNotification {
-            method: "turn/completed".to_string(),
+            method: "item/completed".to_string(),
             params: json!({
-                "turn": {
-                    "id": "turn_1234567890abcdef",
-                    "status": "completed",
+                "item": {
+                    "type": "userMessage",
+                    "text": "hello from user"
                 }
             }),
         };
-        assert_eq!(
-            format_notification(&notification),
-            "turn completed turn_1234567… status=completed"
-        );
+        let formatted = format_monitored_notification(&notification).expect("line expected");
+        assert_eq!(formatted.kind, TaskLineKind::User);
+        assert!(formatted.text.contains("[user]: hello from user"));
     }
 
     #[test]
-    fn formats_legacy_agent_delta_human_readable() {
+    fn ignores_unlisted_methods() {
         let notification = ServerNotification {
-            method: "codex/event/agent_message_delta".to_string(),
+            method: "turn/completed".to_string(),
+            params: json!({
+                "turn": { "status": "completed" }
+            }),
+        };
+        assert!(format_monitored_notification(&notification).is_none());
+    }
+
+    #[test]
+    fn extracts_token_count_metrics() {
+        let notification = ServerNotification {
+            method: "codex/event/token_count".to_string(),
             params: json!({
                 "msg": {
-                    "type": "agent_message_delta",
-                    "delta": "hello from model"
+                    "last_token_usage": {
+                        "cached_input_tokens": 40,
+                        "input_tokens": 10
+                    },
+                    "model_context_window": 200,
+                    "rate_limits": {
+                        "primary": { "used_precent": 61.5 },
+                        "secondary": { "used_precent": 23.0 }
+                    }
                 }
             }),
         };
-        assert_eq!(
-            format_notification(&notification),
-            "agent: hello from model"
-        );
-    }
-
-    #[test]
-    fn suppresses_delta_and_usage_lines_from_pane() {
-        let delta = ServerNotification {
-            method: "item/agentMessage/delta".to_string(),
-            params: json!({ "delta": "partial" }),
-        };
-        let usage = ServerNotification {
-            method: "thread/tokenUsage/updated".to_string(),
-            params: json!({}),
-        };
-        let completed = ServerNotification {
-            method: "turn/completed".to_string(),
-            params: json!({
-                "turn": { "id": "turn_1", "status": "completed" }
-            }),
-        };
-
-        assert!(!should_emit_notification_line(&delta));
-        assert!(!should_emit_notification_line(&usage));
-        assert!(should_emit_notification_line(&completed));
+        let delta = extract_task_metrics_delta(&notification);
+        assert_eq!(delta.context_ratio, Some(0.25));
+        assert_eq!(delta.primary_ratio, Some(61.5));
+        assert_eq!(delta.secondary_ratio, Some(23.0));
     }
 }
