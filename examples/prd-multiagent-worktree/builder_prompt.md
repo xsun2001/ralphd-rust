@@ -13,6 +13,17 @@ You are an autonomous coding agent working on a software project.
 7. Update the PRD to set `finished: true` for the completed task
 8. Append your progress to `progress.md`
 
+1. Work from repository root:
+   - `git rev-parse --show-toplevel`
+2. Create a dedicated branch/worktree for this task:
+   - branch: `task/{{args.task_short_name}}`
+   - worktree: `worktree/{{args.task_short_name}}`
+   - if branch exists already, reuse it.
+3. Implement only this task inside its dedicated worktree.
+4. Run any checks needed for your change.
+5. Commit your task changes on branch `task/{{args.task_short_name}}`.
+6. Do not merge branches. Do not edit other task worktrees.
+
 ## Progress Report Format
 
 APPEND to progress.md (never replace, always append):
@@ -104,3 +115,12 @@ If there are still stories with `passes: false`, end your response normally (ano
 - Commit frequently
 - Keep CI green
 - Read the Codebase Patterns section in progress.md before starting
+
+## Assigned Task payload
+
+- milestone_idx: {{args.milestone_idx}}
+- milestone_description: {{args.milestone_description}}
+- task_idx: {{args.task_idx}}
+- task_short_name: {{args.task_short_name}}
+- task_description: {{args.task_description}}
+- task_success_criteria: {{args.task_success_criteria}}

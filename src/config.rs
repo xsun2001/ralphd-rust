@@ -9,8 +9,7 @@ pub const DEFAULT_CONFIG_FILE: &str = "ralphd.toml";
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RalphdConfig {
-    pub codex: CodexConfig,
-    pub limits: LimitConfig,
+    pub codex: CodexRuntimeConfig,
 }
 
 impl RalphdConfig {
@@ -43,36 +42,29 @@ impl RalphdConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct CodexConfig {
-    pub agent_model: String,
-    pub merge_resolver_model: String,
+pub struct CodexRuntimeConfig {
+    pub default_model: String,
+    pub default_effort: String,
     pub idle_timeout_secs: u64,
     pub retry_limit: usize,
 }
 
-impl Default for CodexConfig {
-    fn default() -> Self {
-        Self {
-            agent_model: "gpt-5.3-codex".to_string(),
-            merge_resolver_model: "gpt-5.3-codex-spark".to_string(),
-            idle_timeout_secs: 300,
-            retry_limit: 3,
+impl CodexRuntimeConfig {
+    pub fn normalized_effort(&self) -> &str {
+        match self.default_effort.as_str() {
+            "low" | "medium" | "high" => &self.default_effort,
+            _ => "medium",
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LimitConfig {
-    pub halt_percent: f64,
-    pub windows_mins: Vec<u64>,
-}
-
-impl Default for LimitConfig {
+impl Default for CodexRuntimeConfig {
     fn default() -> Self {
         Self {
-            halt_percent: 80.0,
-            windows_mins: vec![300, 10080],
+            default_model: "gpt-5.3-codex".to_string(),
+            default_effort: "medium".to_string(),
+            idle_timeout_secs: 300,
+            retry_limit: 0,
         }
     }
 }
@@ -82,13 +74,11 @@ mod tests {
     use super::RalphdConfig;
 
     #[test]
-    fn default_config_has_required_values() {
+    fn defaults_match_runtime_expectations() {
         let cfg = RalphdConfig::default();
-        assert_eq!(cfg.codex.agent_model, "gpt-5.3-codex");
-        assert_eq!(cfg.codex.merge_resolver_model, "gpt-5.3-codex-spark");
+        assert_eq!(cfg.codex.default_model, "gpt-5.3-codex");
+        assert_eq!(cfg.codex.normalized_effort(), "medium");
         assert_eq!(cfg.codex.idle_timeout_secs, 300);
-        assert_eq!(cfg.codex.retry_limit, 3);
-        assert_eq!(cfg.limits.halt_percent, 80.0);
-        assert_eq!(cfg.limits.windows_mins, vec![300, 10080]);
+        assert_eq!(cfg.codex.retry_limit, 0);
     }
 }

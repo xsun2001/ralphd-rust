@@ -1,0 +1,22 @@
+{
+  "milestones": [
+    {
+      "description": "Prepare two task-specific notes via isolated worktrees",
+      "finished": false,
+      "tasks": [
+        {
+          "short_name": "task-note-a",
+          "description": "Create notes/task-note-a.md with a short implementation note",
+          "success_criteria": "File notes/task-note-a.md exists and is committed on task/task-note-a",
+          "finished": false
+        },
+        {
+          "short_name": "task-note-b",
+          "description": "Create notes/task-note-b.md with a short implementation note",
+          "success_criteria": "File notes/task-note-b.md exists and is committed on task/task-note-b",
+          "finished": false
+        }
+      ]
+    }
+  ]
+}

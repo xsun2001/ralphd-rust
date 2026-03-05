@@ -1,0 +1,64 @@
+version = 1
+name = "prd-multiagent-worktree"
+max_iterations = 1
+entry_loop = "main"
+
+[state]
+backend = "sqlite"
+path = ".ralph/log.db"
+
+[[loops]]
+name = "main"
+while.command = "jq -e '[.milestones[] | select((.finished | not) and any(.tasks[]?; .finished | not))] | length > 0' ./prd.json >/dev/null"
+while.shell = "bash"
+
+[[loops.steps]]
+id = "builder-parallel"
+kind = "parallel_agents"
+source.command = """ jq -r '
+  .milestones
+  | to_entries
+  | map(select((.value.finished | not) and any(.value.tasks[]?; .finished | not)))
+  | first as $m
+  | if $m == null then empty else
+      $m.value.tasks
+      | to_entries[]
+      | select(.value.finished | not)
+      | [
+          ($m.key + 1),
+          $m.value.description,
+          (.key + 1),
+          .value.short_name,
+          .value.description,
+          .value.success_criteria
+        ]
+      | @csv
+    end
+' prd.json
+"""
+source.csv.has_header = false
+source.csv.columns = [
+  "milestone_idx",
+  "milestone_description",
+  "task_idx",
+  "task_short_name",
+  "task_description",
+  "task_success_criteria",
+]
+source.csv.delimiter = ","
+prompt.file = "examples/prd-multiagent-worktree/builder_prompt.md"
+
+[[loops.steps]]
+id = "run-merge-loop"
+kind = "loop"
+loop = "merge-loop"
+
+[[loops]]
+name = "merge-loop"
+while.command = "git for-each-ref --format='%(refname:short)' refs/heads/task/ | grep -q ."
+while.shell = "bash"
+
+[[loops.steps]]
+id = "merge-once"
+kind = "agent"
+prompt.file = "examples/prd-multiagent-worktree/merger_prompt.md"

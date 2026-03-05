@@ -67,6 +67,8 @@ pub struct TurnStartParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
@@ -80,6 +82,7 @@ impl TurnStartParams {
             thread_id,
             input: vec![InputItem::text(text)],
             model: None,
+            effort: None,
             cwd: None,
             output_schema: None,
             approval_policy: None,

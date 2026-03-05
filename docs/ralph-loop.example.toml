@@ -1,0 +1,66 @@
+version = 1
+name = "general-ralph-loop"
+max_iterations = 0
+entry_loop = "main"
+
+[state]
+backend = "sqlite" # sqlite | jsonl
+path = ".ralph/state.db"
+
+[[loops]]
+name = "main"
+while.command = "./scripts/loop_continue.sh"
+while.shell = "bash"
+# while.timeout_secs is optional
+
+[[loops.steps]]
+id = "fetch-input"
+kind = "command"
+run = "python scripts/fetch_input.py"
+# timeout_secs is optional
+cwd = "."
+
+[[loops.steps]]
+id = "single-agent"
+kind = "agent"
+# model is optional
+# think_level is optional and supports: low | medium | high | xhigh
+think_level = "xhigh"
+cwd = "."
+prompt.file = "prompt.md"
+
+[[loops.steps]]
+id = "worker-fanout"
+kind = "parallel_agents"
+# model is optional
+# think_level is optional
+# max_parallel is optional (defaults to full fan-out for current iteration)
+think_level = "high"
+cwd = "."
+source.command = "jq -r '.[] | [.id, .title] | @csv' data/tasks.json"
+# source.timeout_secs is optional
+source.csv.has_header = false
+source.csv.columns = ["id", "title"]
+source.csv.delimiter = ","
+prompt.template = """
+Worker {{sub_agent.index1}}/{{sub_agent.count}}\n
+Task {{args.id}}: {{args.title}}\n
+Run {{run.id}} loop iteration {{iteration}}.
+"""
+
+[[loops.steps]]
+id = "merge-loop"
+kind = "loop"
+loop = "merge"
+
+[[loops]]
+name = "merge"
+while.command = "git for-each-ref --format='%(refname:short)' refs/heads/task/ | grep -q ."
+while.shell = "bash"
+# while.timeout_secs is optional
+
+[[loops.steps]]
+id = "merge-once"
+kind = "agent"
+think_level = "medium"
+prompt.file = "merger_prompt.md"

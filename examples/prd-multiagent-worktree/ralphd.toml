@@ -1,0 +1,5 @@
+[codex]
+default_model = "gpt-5.3-codex"
+default_effort = "medium"
+idle_timeout_secs = 300
+retry_limit = 0
