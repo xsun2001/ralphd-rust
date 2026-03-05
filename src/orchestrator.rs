@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -8,7 +9,7 @@ use serde_json::Value;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Interval, interval};
 
@@ -106,9 +107,26 @@ pub async fn run(options: RunOptions) -> Result<()> {
     let prompt_template = fs::read_to_string(&prompt_path)
         .await
         .with_context(|| format!("failed reading prompt file `{}`", prompt_path.display()))?;
+    let (orchestrator_log, orchestrator_log_path) =
+        open_orchestrator_log(&options.repo_root).await?;
+    log_orchestrator_event(
+        &orchestrator_log,
+        serde_json::json!({
+            "event": "orchestrator/start",
+            "repo_root": options.repo_root.display().to_string(),
+            "base_branch": base_branch.as_str(),
+            "builder_model": config.codex.agent_model.as_str(),
+            "merger_model": config.codex.merge_resolver_model.as_str(),
+            "yolo": options.yolo,
+        }),
+    )
+    .await?;
 
     let mut dashboard = Dashboard::new(options.tui)?;
     let (dash_tx, mut dash_rx) = unbounded_channel();
+    let _ = dash_tx.send(DashboardEvent::GlobalLine {
+        line: format!("ralphd log: {}", orchestrator_log_path.display()),
+    });
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -172,6 +190,16 @@ pub async fn run(options: RunOptions) -> Result<()> {
                 milestone_idx + 1
             ),
         });
+        log_orchestrator_event(
+            &orchestrator_log,
+            serde_json::json!({
+                "event": "iteration/start",
+                "iteration": iteration,
+                "milestone_idx": milestone_idx + 1,
+                "milestone_description": milestone.description.as_str(),
+            }),
+        )
+        .await?;
 
         let mut plans = Vec::with_capacity(incomplete_task_indices.len());
         for task_idx in incomplete_task_indices {
@@ -204,11 +232,31 @@ pub async fn run(options: RunOptions) -> Result<()> {
                     plan.branch
                 );
             }
+            log_orchestrator_event(
+                &orchestrator_log,
+                serde_json::json!({
+                    "event": "git/create_worktree/start",
+                    "branch": plan.branch.as_str(),
+                    "base_branch": base_branch.as_str(),
+                    "worktree": plan.worktree.display().to_string(),
+                }),
+            )
+            .await?;
             git::create_worktree(
                 &options.repo_root,
                 &base_branch,
                 &plan.branch,
                 &plan.worktree,
+            )
+            .await?;
+            log_orchestrator_event(
+                &orchestrator_log,
+                serde_json::json!({
+                    "event": "git/create_worktree/completed",
+                    "branch": plan.branch.as_str(),
+                    "base_branch": base_branch.as_str(),
+                    "worktree": plan.worktree.display().to_string(),
+                }),
             )
             .await?;
             let _ = dash_tx.send(DashboardEvent::GlobalLine {
@@ -227,6 +275,7 @@ pub async fn run(options: RunOptions) -> Result<()> {
             &mut dashboard,
             &mut dash_rx,
             cancel_rx.clone(),
+            orchestrator_log.clone(),
             options.yolo,
         )
         .await;
@@ -236,7 +285,13 @@ pub async fn run(options: RunOptions) -> Result<()> {
                 let _ = dash_tx.send(DashboardEvent::GlobalLine {
                     line: "All task threads completed; starting merges.".to_string(),
                 });
-                run_merger_agent_until_all_merged(
+                for task in &results {
+                    let _ = dash_tx.send(DashboardEvent::TaskClosed {
+                        task_key: task.task_key.clone(),
+                    });
+                }
+                pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
+                run_merger_phase(
                     &options.repo_root,
                     &results,
                     &base_branch,
@@ -244,10 +299,17 @@ pub async fn run(options: RunOptions) -> Result<()> {
                     iteration,
                     &config,
                     dash_tx.clone(),
+                    &mut dashboard,
+                    &mut dash_rx,
                     cancel_rx.clone(),
+                    orchestrator_log.clone(),
                     options.yolo,
                 )
                 .await?;
+                let _ = dash_tx.send(DashboardEvent::TaskClosed {
+                    task_key: format!("merge-I{iteration}"),
+                });
+                pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
                 mark_milestone_finished(
                     &options.repo_root,
                     &options.prd_path,
@@ -256,8 +318,13 @@ pub async fn run(options: RunOptions) -> Result<()> {
                 )
                 .await?;
 
-                cleanup_worktrees_and_branches(&options.repo_root, &results, dash_tx.clone())
-                    .await?;
+                cleanup_worktrees_and_branches(
+                    &options.repo_root,
+                    &results,
+                    dash_tx.clone(),
+                    orchestrator_log.clone(),
+                )
+                .await?;
                 if is_cancelled(&cancel_rx) {
                     let _ = dash_tx.send(DashboardEvent::GlobalLine {
                         line: "Interrupted by Ctrl-C.".to_string(),
@@ -276,6 +343,14 @@ pub async fn run(options: RunOptions) -> Result<()> {
                     let _ = dash_tx.send(DashboardEvent::GlobalLine {
                         line: "Usage threshold reached; halting orchestration.".to_string(),
                     });
+                    log_orchestrator_event(
+                        &orchestrator_log,
+                        serde_json::json!({
+                            "event": "orchestrator/halt_on_usage",
+                            "summary": usage.summary_line,
+                        }),
+                    )
+                    .await?;
                     pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
                     break;
                 }
@@ -286,6 +361,14 @@ pub async fn run(options: RunOptions) -> Result<()> {
                 });
                 pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
                 signal_task.abort();
+                log_orchestrator_event(
+                    &orchestrator_log,
+                    serde_json::json!({
+                        "event": "orchestrator/error",
+                        "error": format!("{error:#}"),
+                    }),
+                )
+                .await?;
                 return Err(error);
             }
         }
@@ -296,6 +379,14 @@ pub async fn run(options: RunOptions) -> Result<()> {
     pump_dashboard_until_idle(&mut dashboard, &mut dash_rx).await?;
     dashboard.finish()?;
     signal_task.abort();
+    log_orchestrator_event(
+        &orchestrator_log,
+        serde_json::json!({
+            "event": "orchestrator/stop",
+            "iteration_count": iteration,
+        }),
+    )
+    .await?;
     Ok(())
 }
 
@@ -359,10 +450,13 @@ struct TaskPlan {
 
 #[derive(Debug, Clone)]
 struct TaskRunResult {
+    task_key: String,
     display_title: String,
     branch: String,
     worktree: PathBuf,
 }
+
+type OrchestratorLog = Arc<Mutex<tokio::fs::File>>;
 
 #[derive(Debug, Clone)]
 struct UsageSnapshot {
@@ -412,6 +506,7 @@ async fn run_tasks_for_iteration(
     dashboard: &mut Dashboard,
     dash_rx: &mut UnboundedReceiver<DashboardEvent>,
     mut cancel_rx: watch::Receiver<bool>,
+    orchestrator_log: OrchestratorLog,
     yolo: bool,
 ) -> Result<Vec<TaskRunResult>> {
     let mut join_set = JoinSet::new();
@@ -419,8 +514,10 @@ async fn run_tasks_for_iteration(
         let config = config.clone();
         let dash_tx = dash_tx.clone();
         let cancel_rx = cancel_rx.clone();
-        join_set
-            .spawn(async move { run_single_task(plan, config, dash_tx, cancel_rx, yolo).await });
+        let orchestrator_log = orchestrator_log.clone();
+        join_set.spawn(async move {
+            run_single_task(plan, config, dash_tx, cancel_rx, orchestrator_log, yolo).await
+        });
     }
 
     let mut results = Vec::new();
@@ -463,6 +560,7 @@ async fn run_single_task(
     config: RalphdConfig,
     dash_tx: UnboundedSender<DashboardEvent>,
     cancel_rx: watch::Receiver<bool>,
+    orchestrator_log: OrchestratorLog,
     yolo: bool,
 ) -> Result<TaskRunResult> {
     ensure_parent_dir(&plan.log_path).await?;
@@ -502,6 +600,7 @@ async fn run_single_task(
             &mut log_file,
             dash_tx.clone(),
             cancel_rx.clone(),
+            orchestrator_log.clone(),
             yolo,
         )
         .await;
@@ -513,6 +612,7 @@ async fn run_single_task(
                     status: "completed".to_string(),
                 });
                 return Ok(TaskRunResult {
+                    task_key: plan.task_key.clone(),
                     display_title: plan.display_title.clone(),
                     branch: plan.branch,
                     worktree: plan.worktree,
@@ -559,12 +659,24 @@ async fn run_codex_turn(
     log_file: &mut tokio::fs::File,
     dash_tx: UnboundedSender<DashboardEvent>,
     mut cancel_rx: watch::Receiver<bool>,
+    orchestrator_log: OrchestratorLog,
     yolo: bool,
 ) -> Result<String> {
     if is_cancelled(&cancel_rx) {
         return Ok("interrupted".to_string());
     }
 
+    log_orchestrator_event(
+        &orchestrator_log,
+        serde_json::json!({
+            "event": "agent/spawn",
+            "task_key": task_key,
+            "agent_role": task_role(task_key),
+            "model": model,
+            "cwd": cwd.display().to_string(),
+        }),
+    )
+    .await?;
     let server = CodexAppServer::spawn_with_options(CodexSpawnOptions { yolo }).await?;
     let mut notifications = server.subscribe_notifications();
     let mut server_requests = server.subscribe_server_requests();
@@ -621,6 +733,19 @@ async fn run_codex_turn(
         line: format!("thread={} turn={}", thread.thread.id, turn.turn.id),
         kind: TaskLineKind::System,
     });
+    log_orchestrator_event(
+        &orchestrator_log,
+        serde_json::json!({
+            "event": "agent/session_started",
+            "task_key": task_key,
+            "agent_role": task_role(task_key),
+            "model": model,
+            "session_id": thread.thread.id,
+            "turn_id": turn.turn.id,
+            "cwd": cwd.display().to_string(),
+        }),
+    )
+    .await?;
 
     log_json_line(
         log_file,
@@ -629,6 +754,7 @@ async fn run_codex_turn(
             "event": "turn/start",
             "threadId": thread.thread.id,
             "turnId": turn.turn.id,
+            "model": model,
         }),
     )
     .await?;
@@ -669,6 +795,8 @@ async fn run_codex_turn(
                         kind: monitored_line.kind,
                     });
                 }
+                maybe_log_git_command_from_notification(&orchestrator_log, task_key, &notification)
+                    .await?;
 
                 if notification.method == "turn/completed" {
                     break extract_turn_status(&notification).unwrap_or_else(|| "completed".to_string());
@@ -703,6 +831,17 @@ async fn run_codex_turn(
         }
     };
 
+    log_orchestrator_event(
+        &orchestrator_log,
+        serde_json::json!({
+            "event": "agent/turn_completed",
+            "task_key": task_key,
+            "agent_role": task_role(task_key),
+            "model": model,
+            "status": outcome,
+        }),
+    )
+    .await?;
     server.shutdown().await?;
     Ok(outcome)
 }
@@ -752,6 +891,7 @@ async fn run_merger_agent_until_all_merged(
     config: &RalphdConfig,
     dash_tx: UnboundedSender<DashboardEvent>,
     cancel_rx: watch::Receiver<bool>,
+    orchestrator_log: OrchestratorLog,
     yolo: bool,
 ) -> Result<()> {
     let merge_task_key = format!("merge-I{iteration}");
@@ -759,6 +899,25 @@ async fn run_merger_agent_until_all_merged(
         task_key: merge_task_key.clone(),
         title: format!("Merger iteration {iteration}"),
     });
+    let _ = dash_tx.send(DashboardEvent::TaskLine {
+        task_key: merge_task_key.clone(),
+        line: format!(
+            "Configured merge model: {}",
+            config.codex.merge_resolver_model
+        ),
+        kind: TaskLineKind::System,
+    });
+    log_orchestrator_event(
+        &orchestrator_log,
+        serde_json::json!({
+            "event": "merger/config",
+            "iteration": iteration,
+            "task_key": merge_task_key.as_str(),
+            "model": config.codex.merge_resolver_model.as_str(),
+            "base_branch": base_branch,
+        }),
+    )
+    .await?;
 
     let max_attempts = config.codex.retry_limit + 1;
     for attempt in 1..=max_attempts {
@@ -838,6 +997,7 @@ async fn run_merger_agent_until_all_merged(
             &mut log_file,
             dash_tx.clone(),
             cancel_rx.clone(),
+            orchestrator_log.clone(),
             yolo,
         )
         .await?;
@@ -882,6 +1042,67 @@ async fn run_merger_agent_until_all_merged(
         max_attempts,
         detail
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_merger_phase(
+    repo_root: &Path,
+    task_results: &[TaskRunResult],
+    base_branch: &str,
+    milestone_idx: usize,
+    iteration: usize,
+    config: &RalphdConfig,
+    dash_tx: UnboundedSender<DashboardEvent>,
+    dashboard: &mut Dashboard,
+    dash_rx: &mut UnboundedReceiver<DashboardEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+    orchestrator_log: OrchestratorLog,
+    yolo: bool,
+) -> Result<()> {
+    let merger = run_merger_agent_until_all_merged(
+        repo_root,
+        task_results,
+        base_branch,
+        milestone_idx,
+        iteration,
+        config,
+        dash_tx,
+        cancel_rx.clone(),
+        orchestrator_log,
+        yolo,
+    );
+    tokio::pin!(merger);
+
+    let mut tick = interval(Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            maybe_event = dash_rx.recv() => {
+                if let Some(event) = maybe_event {
+                    dashboard.apply(event);
+                    dashboard.render()?;
+                }
+            }
+            result = &mut merger => {
+                result?;
+                break;
+            }
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && is_cancelled(&cancel_rx) {
+                    // Let merger routine observe cancellation and return.
+                    continue;
+                }
+            }
+            _ = tick.tick() => {
+                if dashboard.poll_quit_requested()? {
+                    dashboard.disable()?;
+                }
+                dashboard.render()?;
+            }
+        }
+    }
+
+    pump_dashboard_until_idle(dashboard, dash_rx).await?;
+    Ok(())
 }
 
 async fn collect_unmerged_task_branches(
@@ -976,13 +1197,52 @@ async fn cleanup_worktrees_and_branches(
     repo_root: &Path,
     task_results: &[TaskRunResult],
     dash_tx: UnboundedSender<DashboardEvent>,
+    orchestrator_log: OrchestratorLog,
 ) -> Result<()> {
     for task in task_results {
         if task.worktree.exists() {
+            log_orchestrator_event(
+                &orchestrator_log,
+                serde_json::json!({
+                    "event": "git/remove_worktree/start",
+                    "task_key": task.task_key.as_str(),
+                    "branch": task.branch.as_str(),
+                    "worktree": task.worktree.display().to_string(),
+                }),
+            )
+            .await?;
             git::remove_worktree(repo_root, &task.worktree).await?;
+            log_orchestrator_event(
+                &orchestrator_log,
+                serde_json::json!({
+                    "event": "git/remove_worktree/completed",
+                    "task_key": task.task_key.as_str(),
+                    "branch": task.branch.as_str(),
+                    "worktree": task.worktree.display().to_string(),
+                }),
+            )
+            .await?;
         }
         if git::branch_exists(repo_root, &task.branch).await? {
+            log_orchestrator_event(
+                &orchestrator_log,
+                serde_json::json!({
+                    "event": "git/delete_branch/start",
+                    "task_key": task.task_key.as_str(),
+                    "branch": task.branch.as_str(),
+                }),
+            )
+            .await?;
             git::delete_branch(repo_root, &task.branch).await?;
+            log_orchestrator_event(
+                &orchestrator_log,
+                serde_json::json!({
+                    "event": "git/delete_branch/completed",
+                    "task_key": task.task_key.as_str(),
+                    "branch": task.branch.as_str(),
+                }),
+            )
+            .await?;
         }
         let _ = dash_tx.send(DashboardEvent::GlobalLine {
             line: format!("Cleaned {}", task.display_title),
@@ -1111,6 +1371,40 @@ async fn pump_dashboard_until_idle(
     }
     dashboard.render()?;
     Ok(())
+}
+
+async fn open_orchestrator_log(repo_root: &Path) -> Result<(OrchestratorLog, PathBuf)> {
+    let file_name = format!("ralphd_{}.jsonl", Utc::now().format("%Y%m%dT%H%M%S"));
+    let path = repo_root.join("logs").join(file_name);
+    ensure_parent_dir(&path).await?;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .await
+        .with_context(|| format!("failed opening orchestrator log `{}`", path.display()))?;
+    Ok((Arc::new(Mutex::new(file)), path))
+}
+
+async fn log_orchestrator_event(log: &OrchestratorLog, value: Value) -> Result<()> {
+    let mut event = serde_json::Map::new();
+    event.insert("ts".to_string(), Value::String(Utc::now().to_rfc3339()));
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                event.insert(k, v);
+            }
+        }
+        other => {
+            event.insert(
+                "event".to_string(),
+                Value::String("orchestrator/raw".to_string()),
+            );
+            event.insert("value".to_string(), other);
+        }
+    }
+    let mut file = log.lock().await;
+    log_json_line(&mut file, Value::Object(event)).await
 }
 
 async fn log_json_line(file: &mut tokio::fs::File, value: serde_json::Value) -> Result<()> {
@@ -1506,6 +1800,65 @@ async fn tick_once(ticker: &mut Interval) {
 fn default_prompt_template() -> &'static str {
     "You are an autonomous coding agent working on this repository.\n\
      Follow the task metadata exactly and only implement the assigned task."
+}
+
+fn task_role(task_key: &str) -> &'static str {
+    if task_key.starts_with("merge-") {
+        "merge"
+    } else {
+        "builder"
+    }
+}
+
+async fn maybe_log_git_command_from_notification(
+    orchestrator_log: &OrchestratorLog,
+    task_key: &str,
+    notification: &ServerNotification,
+) -> Result<()> {
+    if notification.method != "item/started" && notification.method != "item/completed" {
+        return Ok(());
+    }
+    let item = notification.params.get("item").unwrap_or(&Value::Null);
+    let item_type_key = item
+        .get("type")
+        .and_then(Value::as_str)
+        .map(normalize_item_type)
+        .unwrap_or_default();
+    if item_type_key != "commandexecution" {
+        return Ok(());
+    }
+    let Some(command) = extract_command_text(item) else {
+        return Ok(());
+    };
+    if !command.contains("git ") {
+        return Ok(());
+    }
+
+    let normalized = command.replace('"', "");
+    let action = if normalized.contains("git merge") {
+        "merge"
+    } else if normalized.contains("git worktree add") {
+        "worktree_create"
+    } else if normalized.contains("git worktree remove") {
+        "worktree_delete"
+    } else if normalized.contains("git branch -D") || normalized.contains("git branch -d") {
+        "branch_delete"
+    } else {
+        "command"
+    };
+
+    log_orchestrator_event(
+        orchestrator_log,
+        serde_json::json!({
+            "event": "git/command_observed",
+            "task_key": task_key,
+            "agent_role": task_role(task_key),
+            "phase": if notification.method == "item/started" { "started" } else { "completed" },
+            "action": action,
+            "command": command,
+        }),
+    )
+    .await
 }
 
 #[cfg(test)]

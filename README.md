@@ -71,9 +71,11 @@ windows_mins = [300, 10080] # 5h and weekly
 - Raw notification/request events are written to:
   - `logs/<short_name>_<datetime>.jsonl`
   - merger logs: `logs/merge_iteration_<iteration>_attempt_<attempt>_<datetime>.jsonl`
+  - orchestrator log: `logs/ralphd_<datetime>.jsonl` (agent spawn/model/session plus git create/merge/delete lifecycle)
 - Live `ratatui` dashboard:
   - auto-split panes for active threads
   - per-thread rich event stream
+  - coding panes are closed when coding finishes, then merger pane is shown; merger pane closes after merge completes
   - iteration/milestone/task summary
   - usage snapshot (5h/weekly)
   - press `q` to close the dashboard view
